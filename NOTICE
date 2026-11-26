@@ -1,0 +1,15 @@
+Assay (assay-qa)
+Copyright 2026 Assay Contributors
+
+This product includes software architecture and integrations designed around:
+
+- agent-browser (https://agent-browser.dev/introduction)
+  Licensed under the Apache License, Version 2.0.
+- agent-desktop (https://agent-browser.dev/desktop)
+  Licensed under the Apache License, Version 2.0.
+
+THIRD-PARTY DISTRIBUTION NOTE:
+If you build or redistribute container images or bundled distributions containing
+the upstream `agent-browser` binary/package, preserve upstream third-party notices
+included with `agent-browser`, including vendored `axe-core` (Mozilla Public
+License 2.0) and associated MIT/ISC notices.

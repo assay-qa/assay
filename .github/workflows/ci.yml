@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go-core:
+    name: Go Core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet Go packages
+        run: go vet ./...
+
+      - name: Run Go tests
+        run: go test -race -v ./...
+
+      - name: Build CLI binary
+        run: go build -o assay ./cmd/assay
+
+      - name: Validate example test specs
+        run: ./assay validate examples/web-checkout-promo.assay.json examples/hybrid-electron-export.assay.json

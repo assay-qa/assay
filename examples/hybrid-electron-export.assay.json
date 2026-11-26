@@ -1,0 +1,85 @@
+{
+  "$schema": "https://assay-qa.dev/schemas/assay.test.v1.json",
+  "schemaVersion": "assay.test.v1",
+  "id": "tst_electron_export_01",
+  "title": "Export invoice from Electron webview through native OS Save sheet",
+  "driver": "hybrid-electron",
+  "metadata": {
+    "acRefs": ["DESK-88#AC-2"],
+    "tags": ["desktop", "electron", "regression"],
+    "readOnlySafe": false,
+    "authoredBy": "qa-lead@example.dev"
+  },
+  "environment": {
+    "appName": "AcmeNotes",
+    "desktopArgs": ["--user-data-dir=/tmp/assay-acmenotes-clean"],
+    "cleanupCloseApp": true
+  },
+  "steps": [
+    {
+      "id": "step_1",
+      "order": 1,
+      "intent": "Launch AcmeNotes Electron app with an isolated CDP debug port",
+      "driverTarget": "desktop",
+      "action": "launch_cdp",
+      "input": { "app": "AcmeNotes", "waitTreeMs": 15000 },
+      "assertions": [
+        { "id": "a_launch", "mode": "hard", "kind": "desktop_window_exists", "expected": "AcmeNotes" }
+      ]
+    },
+    {
+      "id": "step_2",
+      "order": 2,
+      "intent": "Attach agent-browser to the Electron webview and click Export PDF",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Export PDF" },
+        "fallbacks": [{ "by": "testid", "value": "export-pdf-btn" }]
+      },
+      "assertions": [
+        {
+          "id": "a_sheet_open",
+          "mode": "hard",
+          "kind": "desktop_surface_present",
+          "expected": "sheet"
+        }
+      ]
+    },
+    {
+      "id": "step_3",
+      "order": 3,
+      "intent": "Type output filename inside the native OS Save sheet",
+      "driverTarget": "desktop",
+      "action": "set_value",
+      "surface": "sheet",
+      "target": {
+        "primary": { "by": "desktop_role_name", "role": "textfield", "name": "Save As:" },
+        "fallbacks": [{ "by": "native_id", "value": "save-filename-field" }]
+      },
+      "input": { "value": "invoice-test.pdf", "isSecret": false },
+      "assertions": []
+    },
+    {
+      "id": "step_4",
+      "order": 4,
+      "intent": "Confirm native Save button and wait for OS export notification",
+      "driverTarget": "desktop",
+      "action": "click",
+      "surface": "sheet",
+      "target": {
+        "primary": { "by": "desktop_role_name", "role": "button", "name": "Save", "exact": true }
+      },
+      "assertions": [
+        {
+          "id": "a_notif",
+          "mode": "hard",
+          "kind": "desktop_notification_text",
+          "expected": "Exported invoice-test.pdf",
+          "acClauseId": "DESK-88#AC-2"
+        }
+      ]
+    }
+  ],
+  "budget": { "maxStepRetries": 1, "timeoutMs": 45000 }
+}

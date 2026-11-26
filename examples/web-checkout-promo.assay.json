@@ -1,0 +1,113 @@
+{
+  "$schema": "https://assay-qa.dev/schemas/assay.test.v1.json",
+  "schemaVersion": "assay.test.v1",
+  "id": "tst_checkout_promo_01",
+  "title": "Valid 20% promo code reduces cart total and blocks analytics",
+  "driver": "web",
+  "metadata": {
+    "acRefs": ["PAY-142#AC-1"],
+    "tags": ["checkout", "smoke", "p0"],
+    "readOnlySafe": false,
+    "authoredBy": "qa-analyst@example.dev"
+  },
+  "environment": {
+    "baseUrlVar": "BASE_URL",
+    "allowedDomains": ["staging.shop.example.dev", "api.shop.example.dev"],
+    "authProfile": "customer-standard",
+    "networkMocks": [
+      {
+        "urlPattern": "**/analytics/**",
+        "mode": "abort",
+        "resourceTypes": ["script", "xhr", "fetch"]
+      },
+      {
+        "urlPattern": "**/api/v2/promo/preview",
+        "mode": "fulfill",
+        "status": 200,
+        "allowOrigin": "https://staging.shop.example.dev",
+        "body": { "code": "SAVE20", "discountPct": 20, "valid": true }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "step_1",
+      "order": 1,
+      "intent": "Open the shopping cart page with seeded items",
+      "driverTarget": "web",
+      "action": "open",
+      "input": { "url": "{{BASE_URL}}/cart?seed=mug-24" },
+      "assertions": [
+        {
+          "id": "assert_1_url",
+          "mode": "hard",
+          "kind": "url_matches",
+          "expected": "**/cart*",
+          "acClauseId": "PAY-142#AC-1"
+        },
+        {
+          "id": "assert_1_console",
+          "mode": "hard",
+          "kind": "console_zero_errors",
+          "expected": true
+        }
+      ]
+    },
+    {
+      "id": "step_2",
+      "order": 2,
+      "intent": "Enter promo code SAVE20 into the promo input box",
+      "driverTarget": "web",
+      "action": "fill",
+      "target": {
+        "primary": { "by": "label", "value": "Promo code" },
+        "fallbacks": [
+          { "by": "testid", "value": "promo-code-input" },
+          { "by": "placeholder", "value": "Enter code" }
+        ]
+      },
+      "input": { "value": "SAVE20", "isSecret": false },
+      "assertions": []
+    },
+    {
+      "id": "step_3",
+      "order": 3,
+      "intent": "Click the Apply button to calculate the discount",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Apply", "exact": true },
+        "fallbacks": [
+          { "by": "testid", "value": "apply-promo-btn" },
+          { "by": "css", "value": "#promo-apply-btn" }
+        ]
+      },
+      "assertions": [
+        {
+          "id": "assert_3_net",
+          "mode": "hard",
+          "kind": "network_status",
+          "urlFilter": "/api/v2/promo/preview",
+          "method": "POST",
+          "expected": 200
+        },
+        {
+          "id": "assert_3_total",
+          "mode": "hard",
+          "kind": "text_equals",
+          "target": { "primary": { "by": "testid", "value": "cart-total" } },
+          "expected": "$19.20",
+          "acClauseId": "PAY-142#AC-1"
+        },
+        {
+          "id": "assert_3_visual",
+          "mode": "soft",
+          "kind": "visual_judge",
+          "expected": "Discount badge and updated total $19.20 are clearly legible without text overlap.",
+          "confidenceThreshold": 0.85
+        }
+      ]
+    }
+  ],
+  "budget": { "maxStepRetries": 2, "timeoutMs": 30000 }
+}

@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assay-qa.dev/schemas/assay.test.v1.json",
+  "title": "Assay Test Specification v1 (assay.test.v1)",
+  "description": "Git-native, intent-preserving deterministic-first E2E test specification schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "title", "driver", "steps"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri"
+    },
+    "schemaVersion": {
+      "type": "string",
+      "const": "assay.test.v1"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "driver": {
+      "type": "string",
+      "enum": ["web", "desktop", "hybrid-electron"]
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "acRefs": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "owner": { "type": "string" },
+        "authoredBy": { "type": "string" },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "readOnlySafe": { "type": "boolean" }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "baseUrlVar": { "type": "string" },
+        "allowedDomains": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "authProfile": { "type": "string" },
+        "appName": { "type": "string" },
+        "desktopArgs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "cleanupCloseApp": { "type": "boolean" },
+        "networkMocks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/networkMock" }
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/step" }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxStepRetries": { "type": "integer", "minimum": 0 },
+        "timeoutMs": { "type": "integer", "minimum": 1 }
+      }
+    }
+  },
+  "$defs": {
+    "networkMock": {
+      "type": "object",
+      "required": ["urlPattern", "mode"],
+      "properties": {
+        "urlPattern": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string", "enum": ["abort", "fulfill"] },
+        "resourceTypes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "allowOrigin": { "type": "string" },
+        "body": {}
+      }
+    },
+    "locator": {
+      "type": "object",
+      "required": ["by"],
+      "properties": {
+        "by": {
+          "type": "string",
+          "enum": [
+            "testid",
+            "role",
+            "label",
+            "placeholder",
+            "native_id",
+            "desktop_role_name",
+            "hint",
+            "css",
+            "xpath",
+            "text"
+          ]
+        },
+        "value": { "type": "string" },
+        "role": { "type": "string" },
+        "name": { "type": "string" },
+        "exact": { "type": "boolean" }
+      }
+    },
+    "target": {
+      "type": "object",
+      "required": ["primary"],
+      "properties": {
+        "primary": { "$ref": "#/$defs/locator" },
+        "fallbacks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/locator" }
+        }
+      }
+    },
+    "assertion": {
+      "type": "object",
+      "required": ["id", "mode", "kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string", "enum": ["hard", "soft"] },
+        "kind": { "type": "string", "minLength": 1 },
+        "target": { "$ref": "#/$defs/target" },
+        "urlFilter": { "type": "string" },
+        "method": { "type": "string" },
+        "expected": {},
+        "acClauseId": { "type": "string" },
+        "confidenceThreshold": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": ["id", "order", "intent", "driverTarget", "action"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer", "minimum": 1 },
+        "intent": { "type": "string", "minLength": 1 },
+        "driverTarget": { "type": "string", "enum": ["web", "desktop"] },
+        "action": { "type": "string", "minLength": 1 },
+        "surface": { "type": "string" },
+        "target": { "$ref": "#/$defs/target" },
+        "input": {
+          "type": "object",
+          "properties": {
+            "url": { "type": "string" },
+            "value": { "type": "string" },
+            "secretRef": { "type": "string" },
+            "isSecret": { "type": "boolean" },
+            "app": { "type": "string" },
+            "waitTreeMs": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "requiresHeaded": { "type": "boolean", "default": false },
+        "timeoutMs": { "type": "integer", "minimum": 1 },
+        "assertions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/assertion" }
+        }
+      }
+    }
+  }
+}

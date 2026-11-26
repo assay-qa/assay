@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assay-qa.dev/schemas/roles.v1.json",
+  "title": "Assay Pluggable Decision-Model Role Contracts v1 (ROLE-01..ROLE-07)",
+  "description": "Strict JSON output schemas enforced by ModelRouter (TSD-MOD-05).",
+  "type": "object",
+  "$defs": {
+    "ROLE-01": {
+      "title": "Test Planner / Generator Output",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["outlines"],
+      "properties": {
+        "outlines": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["title", "acRefs", "steps"],
+            "properties": {
+              "title": { "type": "string", "minLength": 1 },
+              "acRefs": { "type": "array", "items": { "type": "string" } },
+              "steps": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["intent", "action"],
+                  "properties": {
+                    "intent": { "type": "string", "minLength": 1 },
+                    "action": { "type": "string", "minLength": 1 },
+                    "targetHint": { "type": "string" },
+                    "assertions": { "type": "array" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ROLE-02": {
+      "title": "Step Executor / Compiler Output",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "primaryLocator", "fallbackLocators", "confidence", "requiresHeaded"],
+      "properties": {
+        "command": { "type": "string", "minLength": 1 },
+        "primaryLocator": { "type": "object" },
+        "fallbackLocators": { "type": "array", "items": { "type": "object" } },
+        "args": { "type": "object" },
+        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "requiresHeaded": { "type": "boolean" }
+      }
+    },
+    "ROLE-03": {
+      "title": "Visual Verifier Output",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "confidence", "regionBoxes", "citedDiffMetrics", "reasoning"],
+      "properties": {
+        "verdict": { "type": "string", "enum": ["PASS", "FAIL", "INCONCLUSIVE"] },
+        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "regionBoxes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["x", "y", "w", "h"],
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "w": { "type": "number" },
+              "h": { "type": "number" }
+            }
+          }
+        },
+        "citedDiffMetrics": { "type": "array", "items": { "type": "string" } },
+        "reasoning": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ROLE-04": {
+      "title": "Assertion Judge Output",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdict", "confidence", "citedEvidenceIds", "reasoning"],
+      "properties": {
+        "verdict": { "type": "string", "enum": ["PASS", "FAIL", "INCONCLUSIVE"] },
+        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "citedEvidenceIds": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "reasoning": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ROLE-05": {
+      "title": "Failure Triager Output",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "category",
+        "confidence",
+        "summary",
+        "citedEvidenceIds",
+        "isExpectationBroken",
+        "recommendedNextAction"
+      ],
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": ["PRODUCT_BUG", "UI_DRIFT", "FLAKE", "ENV_DATA", "MODEL_ERROR"]
+        },
+        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "summary": { "type": "string", "minLength": 1 },
+        "citedEvidenceIds": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "isExpectationBroken": { "type": "boolean" },
+        "recommendedNextAction": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ROLE-06": {
+      "title": "Self-Healer Output",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "patchType",
+        "requiresLeadApproval",
+        "stepId",
+        "jsonPatchOps",
+        "rationale",
+        "citedRef"
+      ],
+      "properties": {
+        "patchType": {
+          "type": "string",
+          "enum": ["LOCATOR_UPDATE", "STEP_SPLIT", "EXPECTATION_CHANGE"]
+        },
+        "requiresLeadApproval": { "type": "boolean" },
+        "stepId": { "type": "string", "minLength": 1 },
+        "jsonPatchOps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "path"],
+            "properties": {
+              "op": { "type": "string", "enum": ["replace", "add", "remove"] },
+              "path": { "type": "string", "pattern": "^/" },
+              "value": {}
+            }
+          }
+        },
+        "rationale": { "type": "string", "minLength": 1 },
+        "citedRef": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ROLE-07": {
+      "title": "Coverage Mapper Output",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mappings"],
+      "properties": {
+        "mappings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["acId", "coverageState", "matchedTestIds", "missingClauses"],
+            "properties": {
+              "acId": { "type": "string", "minLength": 1 },
+              "coverageState": { "type": "string", "enum": ["COVERED", "PARTIAL", "UNCOVERED"] },
+              "matchedTestIds": { "type": "array", "items": { "type": "string" } },
+              "missingClauses": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    }
+  }
+}

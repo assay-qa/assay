@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assay-qa.dev/schemas/evidence.manifest.v1.json",
+  "title": "Assay Evidence Manifest v1 (evidence.manifest.v1)",
+  "description": "Scrubbed, step-correlated evidence index emitted for every Assay test run.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "runId", "testId", "redactionSummary", "stepOffsets"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "evidence.manifest.v1"
+    },
+    "runId": { "type": "string", "minLength": 1 },
+    "testId": { "type": "string", "minLength": 1 },
+    "buildSha": { "type": "string" },
+    "videoPath": { "type": "string" },
+    "contactSheetPath": { "type": "string" },
+    "scrubbedHarPath": { "type": "string" },
+    "consolePath": { "type": "string" },
+    "pageErrorsPath": { "type": "string" },
+    "desktopTracePath": { "type": "string" },
+    "redactionSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harHeadersScrubbedCount", "screenshotBoxesMaskedCount", "redactionVerified"],
+      "properties": {
+        "harHeadersScrubbedCount": { "type": "integer", "minimum": 0 },
+        "screenshotBoxesMaskedCount": { "type": "integer", "minimum": 0 },
+        "redactionVerified": { "type": "boolean" }
+      }
+    },
+    "stepOffsets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["stepId", "videoOffsetMs"],
+        "properties": {
+          "stepId": { "type": "string", "minLength": 1 },
+          "videoOffsetMs": { "type": "number", "minimum": 0 },
+          "snapshotDiffPath": { "type": "string" },
+          "screenshotPath": { "type": "string" },
+          "consoleErrorIds": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "harEntryIndices": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    }
+  }
+}

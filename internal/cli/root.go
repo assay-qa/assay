@@ -1,0 +1,106 @@
+// Package cli implements the assay CLI command router and standard exit codes (TSD-MOD-11).
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os/exec"
+
+	"github.com/assay-qa/assay/internal/version"
+)
+
+const (
+	// ExitOK indicates all active tests or checks passed.
+	ExitOK = 0
+	// ExitTestFail indicates one or more tests or checks failed.
+	ExitTestFail = 1
+	// ExitConfigOrInfra indicates invalid arguments, schema/config errors (ASY-SCHEMA-001), or missing infra.
+	ExitConfigOrInfra = 2
+	// ExitQuarantinedOnly indicates only quarantined flaky tests failed when --allow-quarantined-pass is set.
+	ExitQuarantinedOnly = 3
+)
+
+// Dependencies injects host lookups for deterministic testing.
+type Dependencies struct {
+	LookPath LookPathFunc
+}
+
+// Execute runs the assay CLI with args and returns a canonical exit code (0..3).
+func Execute(args []string, stdout, stderr io.Writer) int {
+	return ExecuteWithDeps(args, stdout, stderr, Dependencies{LookPath: exec.LookPath})
+}
+
+// ExecuteWithDeps runs the CLI with explicit dependencies for testing.
+func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies) int {
+	if deps.LookPath == nil {
+		deps.LookPath = exec.LookPath
+	}
+	if len(args) == 0 {
+		printUsage(stdout)
+		return ExitOK
+	}
+
+	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "help", "-h", "--help":
+		printUsage(stdout)
+		return ExitOK
+	case "version", "--version", "-v":
+		return runVersion(rest, stdout, stderr)
+	case "doctor":
+		return runDoctor(rest, stdout, stderr, deps.LookPath)
+	case "validate":
+		return runValidate(rest, stdout, stderr)
+	case "init", "studio", "run", "triage", "heal", "coverage", "eval":
+		fmt.Fprintf(stderr, "assay %s: not yet implemented in Phase 0 skeleton (planned for Phase 1)\n", cmd)
+		return ExitConfigOrInfra
+	default:
+		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
+		printUsage(stderr)
+		return ExitConfigOrInfra
+	}
+}
+
+func runVersion(args []string, stdout, stderr io.Writer) int {
+	jsonOut := false
+	for _, arg := range args {
+		switch arg {
+		case "--json":
+			jsonOut = true
+		case "-h", "--help":
+			fmt.Fprintln(stdout, "Usage: assay version [--json]")
+			return ExitOK
+		default:
+			fmt.Fprintf(stderr, "unknown flag for version: %s\n", arg)
+			return ExitConfigOrInfra
+		}
+	}
+	if jsonOut {
+		return writeJSON(stdout, version.Current())
+	}
+	fmt.Fprintln(stdout, version.String())
+	return ExitOK
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `assay — Spec-to-Proof Deterministic-First AI Testing Platform
+
+Usage:
+  assay <command> [flags]
+
+Available Commands:
+  doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
+  validate    Validate one or more *.assay.json specs against assay.test.v1
+  version     Print Assay CLI version metadata
+  help        Show this help message
+
+Planned Phase 1 Commands:
+  init        Scaffold assay.config.json, tests/, and CI workflow
+  studio      Launch local Authoring Studio & authenticated WS proxy (ADR-011)
+  run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)
+  triage      Classify failed Evidence Bundles with ROLE-05
+  heal        Propose approval-gated JSON Patch repairs with ROLE-06
+  coverage    Compute AC coverage matrix (ROLE-07 + acRefs)
+  eval        Run the Model SPI golden evaluation harness
+`)
+}

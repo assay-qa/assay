@@ -23,3 +23,14 @@ go.work.sum
 
 # env file
 .env
+.env.*
+!.env.example
+
+# Assay build, runtime artifacts & Studio UI
+bin/
+coverage.out
+.assay/
+studio/node_modules/
+studio/dist/
+.DS_Store
+*.log

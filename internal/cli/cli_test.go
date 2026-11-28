@@ -2,12 +2,16 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/assay-qa/assay/internal/runner"
+	"github.com/assay-qa/assay/internal/spec"
 )
 
 func TestVersionJSON(t *testing.T) {
@@ -86,11 +90,134 @@ func TestValidateValidAndInvalid(t *testing.T) {
 
 func TestUnknownAndPlannedCommands(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	if code := ExecuteWithDeps([]string{"run"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+	if code := ExecuteWithDeps([]string{"studio"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
 		t.Fatalf("expected exit %d for planned stub, got %d", ExitConfigOrInfra, code)
 	}
 	errBuf.Reset()
 	if code := ExecuteWithDeps([]string{"bogus"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
 		t.Fatalf("expected exit %d for unknown command, got %d", ExitConfigOrInfra, code)
 	}
+}
+
+type stubRunner struct {
+	res runner.RunResult
+	err error
+}
+
+func (s *stubRunner) Execute(_ context.Context, sp *spec.TestSpec) (runner.RunResult, error) {
+	out := s.res
+	if out.TestID == "" && sp != nil {
+		out.TestID = sp.ID
+	}
+	return out, s.err
+}
+
+func TestRunCommandUnit(t *testing.T) {
+	validPath := filepath.Join("..", "..", "examples", "web-checkout-promo.assay.json")
+
+	t.Run("missing_args_exit_2", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		if code := ExecuteWithDeps([]string{"run"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+			t.Fatalf("expected exit %d, got %d", ExitConfigOrInfra, code)
+		}
+	})
+
+	t.Run("missing_agent_browser_exit_2", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			LookPath: func(string) (string, error) { return "", errors.New("not found") },
+		}
+		if code := ExecuteWithDeps([]string{"run", validPath}, &out, &errBuf, deps); code != ExitConfigOrInfra {
+			t.Fatalf("expected exit %d when agent-browser missing, got %d", ExitConfigOrInfra, code)
+		}
+	})
+
+	t.Run("invalid_spec_ASY_SCHEMA_001_exit_2", func(t *testing.T) {
+		badFile := filepath.Join(t.TempDir(), "bad.assay.json")
+		if err := os.WriteFile(badFile, []byte(`{"schemaVersion":"assay.test.v1","id":"x","title":"t","driver":"web","steps":[]}`), 0o600); err != nil {
+			t.Fatalf("write bad spec: %v", err)
+		}
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				t.Fatal("RunnerFactory must not be called for invalid spec")
+				return nil, nil
+			},
+		}
+		code := ExecuteWithDeps([]string{"run", "--json", badFile}, &out, &errBuf, deps)
+		if code != ExitConfigOrInfra {
+			t.Fatalf("expected exit %d, got %d", ExitConfigOrInfra, code)
+		}
+		if !strings.Contains(out.String(), `"ASY-SCHEMA-001"`) {
+			t.Fatalf("expected ASY-SCHEMA-001 in output, got %q", out.String())
+		}
+	})
+
+	t.Run("passing_run_json_exit_0", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			RunnerFactory: func(cfg RunConfig) (runner.Runner, error) {
+				return &stubRunner{
+					res: runner.RunResult{
+						FinalState:  runner.StatePassRecord,
+						Passed:      true,
+						LLMCalls:    0,
+						StepsPassed: 3,
+						StepsTotal:  3,
+					},
+				}, nil
+			},
+		}
+		code := ExecuteWithDeps([]string{"run", "--json", "--base-url", "http://127.0.0.1:4123", validPath}, &out, &errBuf, deps)
+		if code != ExitOK {
+			t.Fatalf("expected exit 0, got %d (stderr=%s)", code, errBuf.String())
+		}
+		var rep RunReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("invalid RunReport JSON: %v", err)
+		}
+		if !rep.AllPassed || rep.PassedSpecs != 1 || rep.TotalLLMCalls != 0 {
+			t.Fatalf("unexpected RunReport: %+v", rep)
+		}
+	})
+
+	t.Run("failing_run_exit_1", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{
+					res: runner.RunResult{
+						FinalState: runner.StateFailRecord,
+						Passed:     false,
+						ErrorCode:  "ASY-ASSERT-FAIL",
+						Error:      "expected $19.20 got $24.00",
+					},
+				}, nil
+			},
+		}
+		code := ExecuteWithDeps([]string{"run", validPath}, &out, &errBuf, deps)
+		if code != ExitTestFail {
+			t.Fatalf("expected exit %d, got %d", ExitTestFail, code)
+		}
+	})
+
+	t.Run("aborted_run_exit_2", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{
+					res: runner.RunResult{
+						FinalState: runner.StateAborted,
+						Passed:     false,
+						ErrorCode:  "ASY-DRV-POLICY",
+						Error:      "POLICY_DENIED",
+					},
+				}, nil
+			},
+		}
+		code := ExecuteWithDeps([]string{"run", validPath}, &out, &errBuf, deps)
+		if code != ExitConfigOrInfra {
+			t.Fatalf("expected exit %d, got %d", ExitConfigOrInfra, code)
+		}
+	})
 }

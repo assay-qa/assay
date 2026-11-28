@@ -1,0 +1,953 @@
+package driver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/assay-qa/assay/internal/spec"
+)
+
+const (
+	defaultBrowserBinary  = "agent-browser"
+	defaultActionTimeout  = 25 * time.Second
+	defaultProbeTimeout   = 2 * time.Second
+	defaultCloseTimeout   = 10 * time.Second
+	defaultCommandPadding = 10 * time.Second
+)
+
+// CommandOutput captures the raw stdout/stderr/exit status of a driver CLI invocation.
+type CommandOutput struct {
+	Stdout     string
+	Stderr     string
+	ExitCode   int
+	DurationMS int64
+	TimedOut   bool
+}
+
+// CommandRunner executes a CLI command so BrowserDriver can be unit-tested deterministically.
+type CommandRunner func(ctx context.Context, binary string, args []string, env []string) (CommandOutput, error)
+
+// DefaultCommandRunner invokes the host CLI binary via os/exec.
+func DefaultCommandRunner(ctx context.Context, binary string, args []string, env []string) (CommandOutput, error) {
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	t0 := time.Now()
+	err := cmd.Run()
+	elapsed := time.Since(t0).Milliseconds()
+
+	out := CommandOutput{
+		Stdout:     strings.TrimSpace(stdout.String()),
+		Stderr:     strings.TrimSpace(stderr.String()),
+		DurationMS: elapsed,
+		TimedOut:   errors.Is(ctx.Err(), context.DeadlineExceeded),
+	}
+
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			out.ExitCode = exitErr.ExitCode()
+			return out, nil
+		}
+		if out.TimedOut {
+			out.ExitCode = -1
+			return out, nil
+		}
+		out.ExitCode = -1
+		return out, err
+	}
+	return out, nil
+}
+
+// BrowserOption customizes BrowserDriver construction.
+type BrowserOption func(*BrowserDriver)
+
+// WithBinary overrides the agent-browser executable name or path.
+func WithBinary(binary string) BrowserOption {
+	return func(b *BrowserDriver) {
+		if strings.TrimSpace(binary) != "" {
+			b.binary = binary
+		}
+	}
+}
+
+// WithCommandRunner injects a custom CommandRunner (e.g., for deterministic unit tests).
+func WithCommandRunner(runner CommandRunner) BrowserOption {
+	return func(b *BrowserDriver) {
+		if runner != nil {
+			b.runner = runner
+		}
+	}
+}
+
+// WithDefaultTimeout overrides the default per-command timeout.
+func WithDefaultTimeout(d time.Duration) BrowserOption {
+	return func(b *BrowserDriver) {
+		if d > 0 {
+			b.cfg.DefaultTimeout = d
+		}
+	}
+}
+
+// WithProbeTimeout overrides the fast-fail timeout used for locator probes.
+func WithProbeTimeout(d time.Duration) BrowserOption {
+	return func(b *BrowserDriver) {
+		if d > 0 {
+			b.cfg.ProbeTimeout = d
+		}
+	}
+}
+
+// WithHeaded toggles headed browser execution.
+func WithHeaded(headed bool) BrowserOption {
+	return func(b *BrowserDriver) {
+		b.cfg.Headed = headed
+	}
+}
+
+// BrowserDriver wraps `agent-browser --json --session <id>` (TSD-MOD-03).
+type BrowserDriver struct {
+	mu              sync.RWMutex
+	binary          string
+	runner          CommandRunner
+	sessionID       string
+	cfg             SessionConfig
+	abortedPatterns []string
+}
+
+// NewBrowserDriver constructs a BrowserDriver with safe defaults.
+func NewBrowserDriver(opts ...BrowserOption) *BrowserDriver {
+	b := &BrowserDriver{
+		binary: defaultBrowserBinary,
+		runner: DefaultCommandRunner,
+		cfg: SessionConfig{
+			DefaultTimeout: defaultActionTimeout,
+			ProbeTimeout:   defaultProbeTimeout,
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(b)
+		}
+	}
+	return b
+}
+
+// Target identifies this driver as the web adapter.
+func (b *BrowserDriver) Target() Target {
+	return TargetWeb
+}
+
+// ConfigureSession sets pre-navigation containment, network mocks, and base URL configuration.
+func (b *BrowserDriver) ConfigureSession(cfg SessionConfig) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cfg.DefaultTimeout <= 0 {
+		if b.cfg.DefaultTimeout > 0 {
+			cfg.DefaultTimeout = b.cfg.DefaultTimeout
+		} else {
+			cfg.DefaultTimeout = defaultActionTimeout
+		}
+	}
+	if cfg.ProbeTimeout <= 0 {
+		if b.cfg.ProbeTimeout > 0 {
+			cfg.ProbeTimeout = b.cfg.ProbeTimeout
+		} else {
+			cfg.ProbeTimeout = defaultProbeTimeout
+		}
+	}
+	b.cfg = cfg
+}
+
+// AbortedMockPatterns returns the URL patterns registered with mode="abort" in this session.
+func (b *BrowserDriver) AbortedMockPatterns() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]string, len(b.abortedPatterns))
+	copy(out, b.abortedPatterns)
+	return out
+}
+
+// OpenSession launches an isolated agent-browser session on about:blank with allowedDomains and networkMocks.
+func (b *BrowserDriver) OpenSession(ctx context.Context, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return fmt.Errorf("sessionID must be non-empty")
+	}
+
+	b.mu.Lock()
+	b.sessionID = sessionID
+	mocks := append([]spec.NetworkMock(nil), b.cfg.NetworkMocks...)
+	allowedDomains := append([]string(nil), b.cfg.AllowedDomains...)
+	timeout := b.cfg.DefaultTimeout
+	b.abortedPatterns = nil
+	b.mu.Unlock()
+
+	openArgs := []string{"open"}
+	res, out, err := b.runCLI(ctx, openArgs, timeout, allowedDomains)
+	if err != nil {
+		return fmt.Errorf("open session %q: %w", sessionID, err)
+	}
+	if !res.ok(out) {
+		return fmt.Errorf("open session %q failed: %s", sessionID, res.errorMessage(out))
+	}
+
+	var aborted []string
+	for _, m := range mocks {
+		routeArgs := []string{"network", "route", m.URLPattern}
+		switch m.Mode {
+		case "abort":
+			routeArgs = append(routeArgs, "--abort")
+			aborted = append(aborted, m.URLPattern)
+		case "fulfill":
+			bodyJSON := "{}"
+			if m.Body != nil {
+				switch v := m.Body.(type) {
+				case string:
+					bodyJSON = v
+				default:
+					raw, mErr := json.Marshal(v)
+					if mErr != nil {
+						return fmt.Errorf("marshal mock body for %s: %w", m.URLPattern, mErr)
+					}
+					bodyJSON = string(raw)
+				}
+			}
+			routeArgs = append(routeArgs, "--body", bodyJSON)
+			if m.AllowOrigin != "" {
+				routeArgs = append(routeArgs, "--allow-origin", m.AllowOrigin)
+			}
+		default:
+			return fmt.Errorf("unsupported networkMock mode %q for %s", m.Mode, m.URLPattern)
+		}
+		if len(m.ResourceTypes) > 0 {
+			routeArgs = append(routeArgs, "--resource-type", strings.Join(m.ResourceTypes, ","))
+		}
+
+		rRes, rOut, rErr := b.runCLI(ctx, routeArgs, timeout, nil)
+		if rErr != nil {
+			return fmt.Errorf("register network mock %q: %w", m.URLPattern, rErr)
+		}
+		if !rRes.ok(rOut) {
+			return fmt.Errorf("register network mock %q failed: %s", m.URLPattern, rRes.errorMessage(rOut))
+		}
+	}
+
+	b.mu.Lock()
+	b.abortedPatterns = aborted
+	b.mu.Unlock()
+	return nil
+}
+
+// CloseSession closes the active agent-browser session with a bounded timeout.
+func (b *BrowserDriver) CloseSession(ctx context.Context, sessionID string) error {
+	b.mu.RLock()
+	activeSession := b.sessionID
+	b.mu.RUnlock()
+
+	if sessionID == "" {
+		sessionID = activeSession
+	}
+	if sessionID == "" {
+		return nil
+	}
+
+	b.mu.Lock()
+	b.sessionID = sessionID
+	b.mu.Unlock()
+
+	closeCtx, cancel := context.WithTimeout(ctx, defaultCloseTimeout)
+	defer cancel()
+
+	res, out, err := b.runCLI(closeCtx, []string{"close"}, defaultCloseTimeout, nil)
+	if err != nil {
+		return fmt.Errorf("close session %q: %w", sessionID, err)
+	}
+	if !res.ok(out) {
+		return fmt.Errorf("close session %q failed: %s", sessionID, res.errorMessage(out))
+	}
+	return nil
+}
+
+// Snapshot captures the current interactive accessibility tree from agent-browser.
+func (b *BrowserDriver) Snapshot(ctx context.Context) (string, error) {
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	res, out, err := b.runCLI(ctx, []string{"snapshot", "-i"}, timeout, nil)
+	if err != nil {
+		return "", err
+	}
+	if !res.ok(out) {
+		return "", fmt.Errorf("snapshot failed: %s", res.errorMessage(out))
+	}
+	if snap, ok := res.Data["snapshot"].(string); ok && snap != "" {
+		return snap, nil
+	}
+	return out.Stdout, nil
+}
+
+// ExecuteStep executes one spec.Step deterministically using multi-locator fallback (ADR-004) and safe-retry guards (ADR-005).
+func (b *BrowserDriver) ExecuteStep(ctx context.Context, step spec.Step) (ActionResult, error) {
+	t0 := time.Now()
+	b.mu.RLock()
+	cfg := b.cfg
+	b.mu.RUnlock()
+
+	stepTimeout := cfg.DefaultTimeout
+	if step.TimeoutMS > 0 {
+		stepTimeout = time.Duration(step.TimeoutMS) * time.Millisecond
+	}
+
+	act := strings.ToLower(strings.TrimSpace(step.Action))
+	switch act {
+	case "open", "navigate", "goto":
+		if step.Input == nil || strings.TrimSpace(step.Input.URL) == "" {
+			return ActionResult{
+				OK:          false,
+				ErrorCode:   "ASY-SCHEMA-001",
+				ErrorMsg:    fmt.Sprintf("step %s action %q requires input.url", step.ID, step.Action),
+				Disposition: Disposition{Delivery: "not_delivered", Retry: RetryUnsafe},
+				DurationMS:  time.Since(t0).Milliseconds(),
+			}, nil
+		}
+		targetURL := substituteBaseURL(step.Input.URL, cfg.BaseURL)
+		return b.execSimpleCommand(ctx, step.Action, []string{"open", targetURL}, stepTimeout, t0)
+
+	case "auth_login":
+		profile := cfg.AuthProfile
+		if step.Input != nil {
+			if strings.TrimSpace(step.Input.Profile) != "" {
+				profile = strings.TrimSpace(step.Input.Profile)
+			} else if strings.TrimSpace(step.Input.Value) != "" {
+				profile = strings.TrimSpace(step.Input.Value)
+			}
+		}
+		if profile == "" {
+			return ActionResult{
+				OK:          false,
+				ErrorCode:   "ASY-SCHEMA-001",
+				ErrorMsg:    fmt.Sprintf("step %s action auth_login requires input.profile or environment.authProfile", step.ID),
+				Disposition: Disposition{Delivery: "not_delivered", Retry: RetryUnsafe},
+				DurationMS:  time.Since(t0).Milliseconds(),
+			}, nil
+		}
+		return b.execSimpleCommand(ctx, step.Action, []string{"auth", "login", profile}, stepTimeout, t0)
+
+	case "reload", "back", "forward":
+		return b.execSimpleCommand(ctx, step.Action, []string{act}, stepTimeout, t0)
+
+	case "press":
+		if step.Target == nil {
+			if step.Input == nil || strings.TrimSpace(step.Input.Value) == "" {
+				return ActionResult{
+					OK:          false,
+					ErrorCode:   "ASY-SCHEMA-001",
+					ErrorMsg:    fmt.Sprintf("step %s action press requires input.value", step.ID),
+					Disposition: Disposition{Delivery: "not_delivered", Retry: RetryUnsafe},
+					DurationMS:  time.Since(t0).Milliseconds(),
+				}, nil
+			}
+			return b.execSimpleCommand(ctx, step.Action, []string{"press", step.Input.Value}, stepTimeout, t0)
+		}
+
+	case "wait":
+		if step.Target == nil {
+			waitMS := step.TimeoutMS
+			if waitMS <= 0 && step.Input != nil {
+				waitMS = step.Input.WaitTreeMS
+			}
+			if waitMS <= 0 && step.Input != nil && strings.TrimSpace(step.Input.Value) != "" {
+				if parsed, err := strconv.Atoi(strings.TrimSpace(step.Input.Value)); err == nil {
+					waitMS = parsed
+				}
+			}
+			if waitMS <= 0 {
+				waitMS = 500
+			}
+			return b.execSimpleCommand(ctx, step.Action, []string{"wait", strconv.Itoa(waitMS)}, stepTimeout, t0)
+		}
+	}
+
+	if step.Target == nil {
+		return ActionResult{
+			OK:          false,
+			ErrorCode:   "ASY-SCHEMA-001",
+			ErrorMsg:    fmt.Sprintf("step %s action %q requires target", step.ID, step.Action),
+			Disposition: Disposition{Delivery: "not_delivered", Retry: RetryUnsafe},
+			DurationMS:  time.Since(t0).Milliseconds(),
+		}, nil
+	}
+
+	inputVal, err := resolveStepInputValue(step.Input)
+	if err != nil {
+		return ActionResult{
+			OK:          false,
+			ErrorCode:   "ASY-SCHEMA-001",
+			ErrorMsg:    err.Error(),
+			Disposition: Disposition{Delivery: "not_delivered", Retry: RetryUnsafe},
+			DurationMS:  time.Since(t0).Milliseconds(),
+		}, nil
+	}
+
+	return b.resolveAndAct(ctx, step.Action, *step.Target, inputVal, stepTimeout, cfg.ProbeTimeout, t0)
+}
+
+func (b *BrowserDriver) execSimpleCommand(
+	ctx context.Context,
+	action string,
+	args []string,
+	timeout time.Duration,
+	started time.Time,
+) (ActionResult, error) {
+	res, out, err := b.runCLI(ctx, args, timeout, nil)
+	if err != nil {
+		return ActionResult{}, err
+	}
+	if res.ok(out) {
+		return ActionResult{
+			OK:          true,
+			Disposition: Disposition{Delivery: "delivered", Retry: RetrySafe},
+			DurationMS:  time.Since(started).Milliseconds(),
+			Data:        res.Data,
+		}, nil
+	}
+	errMsg := res.errorMessage(out)
+	code, disp := ClassifyDriverError(action, out.ExitCode, errMsg, out.TimedOut)
+	return ActionResult{
+		OK:          false,
+		ErrorCode:   code,
+		ErrorMsg:    errMsg,
+		Disposition: disp,
+		DurationMS:  time.Since(started).Milliseconds(),
+		Data:        res.Data,
+	}, nil
+}
+
+func (b *BrowserDriver) resolveAndAct(
+	ctx context.Context,
+	action string,
+	target spec.Target,
+	inputVal *string,
+	stepTimeout time.Duration,
+	probeTimeout time.Duration,
+	started time.Time,
+) (ActionResult, error) {
+	chain := LocatorChain(target)
+	attempts := make([]LocatorAttempt, 0, len(chain))
+
+	// Snapshot interactive refs once so role locators can resolve cleanly without extra `find` waits.
+	snapRes, snapOut, snapErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
+	var snapRefs []SnapshotRef
+	if snapErr == nil && snapRes.ok(snapOut) {
+		snapRefs = parseSnapshotRefs(snapRes.Data)
+	}
+
+	for _, item := range chain {
+		loc := item.Locator
+
+		if cssSel, isCSS := LocatorToCSS(loc); isCSS {
+			cntRes, cntOut, cntErr := b.runCLI(ctx, []string{"get", "count", cssSel}, probeTimeout, nil)
+			if cntErr != nil {
+				return ActionResult{}, cntErr
+			}
+			if cntOut.TimedOut {
+				code, disp := ClassifyDriverError("get", cntOut.ExitCode, cntRes.errorMessage(cntOut), true)
+				attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "probe_timeout", Error: cntRes.errorMessage(cntOut)})
+				return ActionResult{
+					OK:          false,
+					ErrorCode:   code,
+					ErrorMsg:    cntRes.errorMessage(cntOut),
+					Disposition: disp,
+					Attempts:    attempts,
+					DurationMS:  time.Since(started).Milliseconds(),
+				}, nil
+			}
+			count := intFromData(cntRes.Data, "count")
+			if !cntRes.ok(cntOut) || count == 0 {
+				attempts = append(attempts, LocatorAttempt{
+					Label:  item.Label,
+					By:     loc.By,
+					Status: "not_found_count_0",
+					Error:  cntRes.errorMessage(cntOut),
+				})
+				continue
+			}
+
+			args, buildErr := buildSelectorActionArgs(action, cssSel, inputVal)
+			if buildErr != nil {
+				return ActionResult{
+					OK:          false,
+					ErrorCode:   "ASY-SCHEMA-001",
+					ErrorMsg:    buildErr.Error(),
+					Disposition: Disposition{Delivery: "not_delivered", Retry: RetryUnsafe},
+					Attempts:    attempts,
+					DurationMS:  time.Since(started).Milliseconds(),
+				}, nil
+			}
+			actRes, actOut, actErr := b.runCLI(ctx, args, stepTimeout, nil)
+			if actErr != nil {
+				return ActionResult{}, actErr
+			}
+			if actRes.ok(actOut) {
+				matched := loc
+				return ActionResult{
+					OK:             true,
+					Disposition:    Disposition{Delivery: "delivered", Retry: RetrySafe},
+					MatchedBy:      item.Label,
+					MatchedLocator: &matched,
+					Attempts:       attempts,
+					DurationMS:     time.Since(started).Milliseconds(),
+					Data:           actRes.Data,
+				}, nil
+			}
+			errMsg := actRes.errorMessage(actOut)
+			code, disp := ClassifyDriverError(action, actOut.ExitCode, errMsg, actOut.TimedOut)
+			attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "action_failed", Error: errMsg})
+			if disp.OutcomeUnknown || disp.Retry == RetryUnknown || code == "ASY-DRV-POLICY" {
+				return ActionResult{
+					OK:          false,
+					ErrorCode:   code,
+					ErrorMsg:    errMsg,
+					Disposition: disp,
+					Attempts:    attempts,
+					DurationMS:  time.Since(started).Milliseconds(),
+				}, nil
+			}
+			continue
+		}
+
+		if loc.By == "role" {
+			if ref, ok := matchRoleRef(snapRefs, loc); ok {
+				args, buildErr := buildSelectorActionArgs(action, ref, inputVal)
+				if buildErr == nil {
+					actRes, actOut, actErr := b.runCLI(ctx, args, stepTimeout, nil)
+					if actErr != nil {
+						return ActionResult{}, actErr
+					}
+					if actRes.ok(actOut) {
+						matched := loc
+						return ActionResult{
+							OK:             true,
+							Disposition:    Disposition{Delivery: "delivered", Retry: RetrySafe},
+							MatchedBy:      item.Label,
+							MatchedLocator: &matched,
+							Attempts:       attempts,
+							DurationMS:     time.Since(started).Milliseconds(),
+							Data:           actRes.Data,
+						}, nil
+					}
+					errMsg := actRes.errorMessage(actOut)
+					code, disp := ClassifyDriverError(action, actOut.ExitCode, errMsg, actOut.TimedOut)
+					attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "ref_action_failed", Error: errMsg})
+					if disp.OutcomeUnknown || disp.Retry == RetryUnknown || code == "ASY-DRV-POLICY" {
+						return ActionResult{
+							OK:          false,
+							ErrorCode:   code,
+							ErrorMsg:    errMsg,
+							Disposition: disp,
+							Attempts:    attempts,
+							DurationMS:  time.Since(started).Milliseconds(),
+						}, nil
+					}
+					continue
+				}
+			}
+		}
+
+		findArgs, supported := buildFindArgs(loc, action, inputVal)
+		if !supported {
+			attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "unsupported_locator"})
+			continue
+		}
+
+		findRes, findOut, findErr := b.runCLI(ctx, findArgs, probeTimeout, nil)
+		if findErr != nil {
+			return ActionResult{}, findErr
+		}
+		if findRes.ok(findOut) {
+			matched := loc
+			return ActionResult{
+				OK:             true,
+				Disposition:    Disposition{Delivery: "delivered", Retry: RetrySafe},
+				MatchedBy:      item.Label,
+				MatchedLocator: &matched,
+				Attempts:       attempts,
+				DurationMS:     time.Since(started).Milliseconds(),
+				Data:           findRes.Data,
+			}, nil
+		}
+
+		errMsg := findRes.errorMessage(findOut)
+		code, disp := ClassifyDriverError(action, findOut.ExitCode, errMsg, findOut.TimedOut)
+		attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "find_failed", Error: errMsg})
+		if disp.OutcomeUnknown || disp.Retry == RetryUnknown || code == "ASY-DRV-POLICY" {
+			return ActionResult{
+				OK:          false,
+				ErrorCode:   code,
+				ErrorMsg:    errMsg,
+				Disposition: disp,
+				Attempts:    attempts,
+				DurationMS:  time.Since(started).Milliseconds(),
+			}, nil
+		}
+	}
+
+	return ActionResult{
+		OK:          false,
+		ErrorCode:   "ASY-RUN-LOCATOR",
+		ErrorMsg:    fmt.Sprintf("all %d locator(s) failed for action %q", len(chain), action),
+		Disposition: Disposition{Delivery: "not_delivered", Retry: RetrySafe},
+		Attempts:    attempts,
+		DurationMS:  time.Since(started).Milliseconds(),
+	}, nil
+}
+
+// CurrentURL returns the active tab URL.
+func (b *BrowserDriver) CurrentURL(ctx context.Context) (string, error) {
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	res, out, err := b.runCLI(ctx, []string{"get", "url"}, timeout, nil)
+	if err != nil {
+		return "", err
+	}
+	if !res.ok(out) {
+		return "", fmt.Errorf("get url failed: %s", res.errorMessage(out))
+	}
+	u, _ := res.Data["url"].(string)
+	return u, nil
+}
+
+// WaitForURL waits up to timeout for the browser URL to match pattern and returns the current URL and whether wait succeeded.
+func (b *BrowserDriver) WaitForURL(ctx context.Context, pattern string, timeout time.Duration) (string, bool, error) {
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	wRes, wOut, wErr := b.runCLI(ctx, []string{"wait", "--url", pattern}, timeout, nil)
+	matched := wErr == nil && wRes.ok(wOut)
+	current, curErr := b.CurrentURL(ctx)
+	if curErr != nil && wErr != nil {
+		return "", false, curErr
+	}
+	return current, matched, nil
+}
+
+// ElementText resolves target through the ADR-004 locator chain and returns its visible text.
+func (b *BrowserDriver) ElementText(ctx context.Context, target spec.Target) (string, error) {
+	b.mu.RLock()
+	probeTimeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	sel, err := b.resolveProbeSelector(ctx, target, probeTimeout)
+	if err != nil {
+		return "", err
+	}
+	res, out, err := b.runCLI(ctx, []string{"get", "text", sel}, probeTimeout, nil)
+	if err != nil {
+		return "", err
+	}
+	if !res.ok(out) {
+		return "", fmt.Errorf("get text %s failed: %s", sel, res.errorMessage(out))
+	}
+	txt, _ := res.Data["text"].(string)
+	return txt, nil
+}
+
+// ElementVisible resolves target through the ADR-004 locator chain and checks visibility.
+func (b *BrowserDriver) ElementVisible(ctx context.Context, target spec.Target) (bool, error) {
+	b.mu.RLock()
+	probeTimeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	sel, err := b.resolveProbeSelector(ctx, target, probeTimeout)
+	if err != nil {
+		return false, err
+	}
+	res, out, err := b.runCLI(ctx, []string{"is", "visible", sel}, probeTimeout, nil)
+	if err != nil {
+		return false, err
+	}
+	if !res.ok(out) {
+		return false, fmt.Errorf("is visible %s failed: %s", sel, res.errorMessage(out))
+	}
+	vis, _ := res.Data["visible"].(bool)
+	return vis, nil
+}
+
+func (b *BrowserDriver) resolveProbeSelector(ctx context.Context, target spec.Target, probeTimeout time.Duration) (string, error) {
+	chain := LocatorChain(target)
+	var snapRefs []SnapshotRef
+	snapLoaded := false
+
+	for _, item := range chain {
+		loc := item.Locator
+		if cssSel, ok := LocatorToCSS(loc); ok {
+			cntRes, cntOut, cntErr := b.runCLI(ctx, []string{"get", "count", cssSel}, probeTimeout, nil)
+			if cntErr == nil && cntRes.ok(cntOut) && intFromData(cntRes.Data, "count") > 0 {
+				return cssSel, nil
+			}
+			continue
+		}
+		if loc.By == "role" {
+			if !snapLoaded {
+				snapLoaded = true
+				sRes, sOut, sErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
+				if sErr == nil && sRes.ok(sOut) {
+					snapRefs = parseSnapshotRefs(sRes.Data)
+				}
+			}
+			if ref, ok := matchRoleRef(snapRefs, loc); ok {
+				return ref, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no locator in chain resolved element for probe")
+}
+
+// NetworkRequests retrieves captured network entries filtered by optional URL substring and HTTP method.
+func (b *BrowserDriver) NetworkRequests(ctx context.Context, urlFilter, method string) ([]NetworkRequest, error) {
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	args := []string{"network", "requests"}
+	if urlFilter != "" {
+		args = append(args, "--filter", urlFilter)
+	}
+	if method != "" {
+		args = append(args, "--method", strings.ToUpper(method))
+	}
+
+	res, out, err := b.runCLI(ctx, args, timeout, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !res.ok(out) {
+		return nil, fmt.Errorf("network requests failed: %s", res.errorMessage(out))
+	}
+	rawReqs, ok := res.Data["requests"]
+	if !ok || rawReqs == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(rawReqs)
+	if err != nil {
+		return nil, err
+	}
+	var reqs []NetworkRequest
+	if err := json.Unmarshal(encoded, &reqs); err != nil {
+		return nil, err
+	}
+	return reqs, nil
+}
+
+// ConsoleMessages retrieves captured browser console entries.
+func (b *BrowserDriver) ConsoleMessages(ctx context.Context) ([]ConsoleMessage, error) {
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	res, out, err := b.runCLI(ctx, []string{"console"}, timeout, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !res.ok(out) {
+		return nil, fmt.Errorf("console failed: %s", res.errorMessage(out))
+	}
+	rawMsgs, ok := res.Data["messages"]
+	if !ok || rawMsgs == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(rawMsgs)
+	if err != nil {
+		return nil, err
+	}
+	var msgs []ConsoleMessage
+	if err := json.Unmarshal(encoded, &msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
+// PageErrors retrieves uncaught browser page errors.
+func (b *BrowserDriver) PageErrors(ctx context.Context) ([]PageError, error) {
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	res, out, err := b.runCLI(ctx, []string{"errors"}, timeout, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !res.ok(out) {
+		return nil, fmt.Errorf("errors failed: %s", res.errorMessage(out))
+	}
+	rawErrs, ok := res.Data["errors"]
+	if !ok || rawErrs == nil {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(rawErrs)
+	if err != nil {
+		return nil, err
+	}
+	var errs []PageError
+	if err := json.Unmarshal(encoded, &errs); err != nil {
+		return nil, err
+	}
+	return errs, nil
+}
+
+type cliEnvelope struct {
+	Success *bool          `json:"success"`
+	Data    map[string]any `json:"data"`
+	Error   string         `json:"error"`
+}
+
+func (e cliEnvelope) ok(out CommandOutput) bool {
+	if out.ExitCode != 0 || out.TimedOut {
+		return false
+	}
+	if e.Success != nil {
+		return *e.Success
+	}
+	return e.Error == ""
+}
+
+func (e cliEnvelope) errorMessage(out CommandOutput) string {
+	if e.Error != "" {
+		return e.Error
+	}
+	if out.Stderr != "" {
+		return out.Stderr
+	}
+	if out.Stdout != "" {
+		return out.Stdout
+	}
+	if out.TimedOut {
+		return "command timed out"
+	}
+	return fmt.Sprintf("agent-browser exited with code %d", out.ExitCode)
+}
+
+func (b *BrowserDriver) runCLI(
+	ctx context.Context,
+	cmdArgs []string,
+	timeout time.Duration,
+	allowedDomains []string,
+) (cliEnvelope, CommandOutput, error) {
+	b.mu.RLock()
+	sessionID := b.sessionID
+	headed := b.cfg.Headed
+	binary := b.binary
+	runner := b.runner
+	if timeout <= 0 {
+		timeout = b.cfg.DefaultTimeout
+	}
+	if timeout <= 0 {
+		timeout = defaultActionTimeout
+	}
+	b.mu.RUnlock()
+
+	args := make([]string, 0, len(cmdArgs)+8)
+	if sessionID != "" {
+		args = append(args, "--session", sessionID)
+	}
+	if headed {
+		args = append(args, "--headed")
+	}
+	if len(allowedDomains) > 0 {
+		args = append(args, "--allowed-domains", strings.Join(allowedDomains, ","))
+	}
+	hasJSON := false
+	for _, a := range cmdArgs {
+		if a == "--json" {
+			hasJSON = true
+			break
+		}
+	}
+	if !hasJSON {
+		args = append(args, "--json")
+	}
+	args = append(args, cmdArgs...)
+
+	env := append(os.Environ(),
+		fmt.Sprintf("AGENT_BROWSER_DEFAULT_TIMEOUT=%d", timeout.Milliseconds()),
+		"AGENT_BROWSER_NO_VERSION_CHECK=1",
+	)
+
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout+defaultCommandPadding)
+	defer cancel()
+
+	out, err := runner(cmdCtx, binary, args, env)
+	if err != nil {
+		return cliEnvelope{}, out, err
+	}
+
+	var envResp cliEnvelope
+	if out.Stdout != "" {
+		if jErr := json.Unmarshal([]byte(out.Stdout), &envResp); jErr != nil {
+			envResp = cliEnvelope{}
+		}
+	}
+	return envResp, out, nil
+}
+
+func substituteBaseURL(rawURL, baseURL string) string {
+	if baseURL == "" {
+		return rawURL
+	}
+	trimmedBase := strings.TrimRight(baseURL, "/")
+	out := strings.ReplaceAll(rawURL, "{{BASE_URL}}", trimmedBase)
+	return out
+}
+
+func resolveStepInputValue(in *spec.StepInput) (*string, error) {
+	if in == nil {
+		return nil, nil
+	}
+	if in.Value != "" {
+		v := in.Value
+		return &v, nil
+	}
+	if in.SecretRef != "" {
+		v, ok := os.LookupEnv(in.SecretRef)
+		if !ok {
+			return nil, fmt.Errorf("secretRef env var %q is not set", in.SecretRef)
+		}
+		return &v, nil
+	}
+	return nil, nil
+}
+
+func intFromData(data map[string]any, key string) int {
+	if data == nil {
+		return 0
+	}
+	v, ok := data[key]
+	if !ok {
+		return 0
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	default:
+		return 0
+	}
+}

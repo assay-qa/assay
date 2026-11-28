@@ -1,0 +1,292 @@
+package runner
+
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/spec"
+	"github.com/assay-qa/assay/internal/verifier"
+)
+
+type mockDriver struct {
+	openCalled  atomic.Int32
+	closeCalled atomic.Int32
+	snapCalled  atomic.Int32
+	execCalled  atomic.Int32
+	execFn      func(ctx context.Context, step spec.Step, callNum int) (driver.ActionResult, error)
+}
+
+func (m *mockDriver) Target() driver.Target { return driver.TargetWeb }
+func (m *mockDriver) ConfigureSession(driver.SessionConfig) {
+}
+func (m *mockDriver) OpenSession(context.Context, string) error {
+	m.openCalled.Add(1)
+	return nil
+}
+func (m *mockDriver) CloseSession(context.Context, string) error {
+	m.closeCalled.Add(1)
+	return nil
+}
+func (m *mockDriver) Snapshot(context.Context) (string, error) {
+	m.snapCalled.Add(1)
+	return "snap-ok", nil
+}
+func (m *mockDriver) ExecuteStep(ctx context.Context, step spec.Step) (driver.ActionResult, error) {
+	n := int(m.execCalled.Add(1))
+	return m.execFn(ctx, step, n)
+}
+
+type mockVerifier struct {
+	hardCalled atomic.Int32
+	softCalled atomic.Int32
+	hardFn     func(a spec.Assertion) verifier.AssertionResult
+	softFn     func(a spec.Assertion) verifier.AssertionResult
+}
+
+func (m *mockVerifier) EvaluateHard(_ context.Context, a spec.Assertion) (verifier.AssertionResult, error) {
+	m.hardCalled.Add(1)
+	if m.hardFn != nil {
+		return m.hardFn(a), nil
+	}
+	return verifier.AssertionResult{AssertionID: a.ID, Kind: a.Kind, Mode: "hard", Verdict: verifier.VerdictPass}, nil
+}
+
+func (m *mockVerifier) EvaluateSoft(_ context.Context, a spec.Assertion, _ string) (verifier.AssertionResult, error) {
+	m.softCalled.Add(1)
+	if m.softFn != nil {
+		return m.softFn(a), nil
+	}
+	return verifier.AssertionResult{AssertionID: a.ID, Kind: a.Kind, Mode: "soft", Verdict: verifier.VerdictNeedsReview}, nil
+}
+
+func baseSpec(steps []spec.Step) *spec.TestSpec {
+	return &spec.TestSpec{
+		SchemaVer: spec.SchemaVersionV1,
+		ID:        "tst_runner",
+		Title:     "Runner test spec",
+		Driver:    "web",
+		Steps:     steps,
+		Budget:    &spec.Budget{MaxStepRetries: 2, TimeoutMS: 5000},
+	}
+}
+
+func TestRunnerHappyPathZeroLLM(t *testing.T) {
+	drv := &mockDriver{
+		execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+			return driver.ActionResult{OK: true, MatchedBy: "primary", Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+		},
+	}
+	ver := &mockVerifier{}
+	r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond})
+
+	s := baseSpec([]spec.Step{
+		{
+			ID: "s1", Order: 1, Intent: "Open page", DriverTarget: "web", Action: "open",
+			Input:      &spec.StepInput{URL: "http://127.0.0.1/cart"},
+			Assertions: []spec.Assertion{{ID: "a1", Mode: "hard", Kind: "url_matches", Expected: "**/cart*"}},
+		},
+	})
+
+	res, err := r.Execute(context.Background(), s)
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Passed || res.FinalState != StatePassRecord || res.LLMCalls != 0 || res.LLMCostUSD != 0 {
+		t.Fatalf("unexpected run result: %+v", res)
+	}
+	if drv.closeCalled.Load() != 1 {
+		t.Fatalf("expected CloseSession called once, got %d", drv.closeCalled.Load())
+	}
+}
+
+func TestRunnerObserveRecoveryADR005(t *testing.T) {
+	t.Run("postcondition_met_recovers_without_blind_retry", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{
+					OK:          false,
+					ErrorCode:   "ASY-DRV-TIMEOUT",
+					ErrorMsg:    "outcome_unknown",
+					Disposition: driver.Disposition{Delivery: "unknown", Retry: driver.RetryUnknown, OutcomeUnknown: true},
+				}, nil
+			},
+		}
+		ver := &mockVerifier{
+			hardFn: func(a spec.Assertion) verifier.AssertionResult {
+				return verifier.AssertionResult{AssertionID: a.ID, Kind: a.Kind, Mode: "hard", Verdict: verifier.VerdictPass}
+			},
+		}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond})
+
+		s := baseSpec([]spec.Step{
+			{
+				ID: "s_pay", Order: 1, Intent: "Submit order", DriverTarget: "web", Action: "click",
+				Target:     &spec.Target{Primary: spec.Locator{By: "testid", Value: "pay"}},
+				Assertions: []spec.Assertion{{ID: "a_url", Mode: "hard", Kind: "url_matches", Expected: "**/confirmed*"}},
+			},
+		})
+
+		res, err := r.Execute(context.Background(), s)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if !res.Passed || res.FinalState != StatePassRecord {
+			t.Fatalf("expected recovery pass, got %+v", res)
+		}
+		if drv.execCalled.Load() != 1 {
+			t.Fatalf("ADR-005 violation: expected ExecuteStep called once (no blind retry), got %d", drv.execCalled.Load())
+		}
+		if drv.snapCalled.Load() != 1 {
+			t.Fatalf("expected Snapshot called during OBSERVE_RECOVERY, got %d", drv.snapCalled.Load())
+		}
+	})
+
+	t.Run("postcondition_missing_fails_without_blind_retry", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{
+					OK:          false,
+					ErrorCode:   "ASY-DRV-TIMEOUT",
+					ErrorMsg:    "outcome_unknown",
+					Disposition: driver.Disposition{Delivery: "unknown", Retry: driver.RetryUnsafe, OutcomeUnknown: true},
+				}, nil
+			},
+		}
+		ver := &mockVerifier{
+			hardFn: func(a spec.Assertion) verifier.AssertionResult {
+				return verifier.AssertionResult{AssertionID: a.ID, Kind: a.Kind, Mode: "hard", Verdict: verifier.VerdictFail}
+			},
+		}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond})
+
+		s := baseSpec([]spec.Step{
+			{
+				ID: "s_pay", Order: 1, Intent: "Submit order", DriverTarget: "web", Action: "click",
+				Target:     &spec.Target{Primary: spec.Locator{By: "testid", Value: "pay"}},
+				Assertions: []spec.Assertion{{ID: "a_url", Mode: "hard", Kind: "url_matches", Expected: "**/confirmed*"}},
+			},
+		})
+
+		res, err := r.Execute(context.Background(), s)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if res.Passed || res.FinalState != StateFailRecord {
+			t.Fatalf("expected FAIL_RECORD, got %+v", res)
+		}
+		if drv.execCalled.Load() != 1 {
+			t.Fatalf("ADR-005 violation: expected ExecuteStep called once (no blind retry), got %d", drv.execCalled.Load())
+		}
+	})
+}
+
+func TestRunnerSafeRetryAndAbortRules(t *testing.T) {
+	t.Run("stale_ref_safe_retry_succeeds", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, callNum int) (driver.ActionResult, error) {
+				if callNum == 1 {
+					return driver.ActionResult{
+						OK:          false,
+						ErrorCode:   "ASY-RUN-LOCATOR",
+						ErrorMsg:    "STALE_REF",
+						Disposition: driver.Disposition{Delivery: "not_delivered", Retry: driver.RetrySafe},
+					}, nil
+				}
+				return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+			},
+		}
+		ver := &mockVerifier{}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond})
+		s := baseSpec([]spec.Step{{ID: "s1", Order: 1, Intent: "Click", DriverTarget: "web", Action: "click"}})
+
+		res, err := r.Execute(context.Background(), s)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if !res.Passed || len(res.Steps) != 1 || res.Steps[0].RetriesUsed != 1 || drv.snapCalled.Load() != 1 {
+			t.Fatalf("expected 1 safe retry with snapshot, got %+v snaps=%d", res, drv.snapCalled.Load())
+		}
+	})
+
+	t.Run("policy_denied_aborts_without_retry", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{
+					OK:          false,
+					ErrorCode:   "ASY-DRV-POLICY",
+					ErrorMsg:    "POLICY_DENIED",
+					Disposition: driver.Disposition{Delivery: "rejected", Retry: driver.RetryUnsafe},
+				}, nil
+			},
+		}
+		ver := &mockVerifier{}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond})
+		s := baseSpec([]spec.Step{{ID: "s1", Order: 1, Intent: "Open", DriverTarget: "web", Action: "open"}})
+
+		res, err := r.Execute(context.Background(), s)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if res.FinalState != StateAborted || drv.execCalled.Load() != 1 {
+			t.Fatalf("expected ABORTED with 0 retries, got %+v calls=%d", res, drv.execCalled.Load())
+		}
+	})
+
+	t.Run("page_wedged_two_consecutive_timeouts", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{
+					OK:          false,
+					ErrorCode:   "ASY-DRV-TIMEOUT",
+					ErrorMsg:    "timed out",
+					Disposition: driver.Disposition{Delivery: "not_delivered", Retry: driver.RetrySafe},
+				}, nil
+			},
+		}
+		ver := &mockVerifier{}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond})
+		s := baseSpec([]spec.Step{{ID: "s1", Order: 1, Intent: "Wait", DriverTarget: "web", Action: "wait"}})
+
+		res, err := r.Execute(context.Background(), s)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if res.FinalState != StateFailRecord || drv.execCalled.Load() != 2 {
+			t.Fatalf("expected page_wedged failure after 2 consecutive timeouts, got %+v calls=%d", res, drv.execCalled.Load())
+		}
+	})
+
+	t.Run("hard_failure_short_circuits_soft_assertions", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+			},
+		}
+		ver := &mockVerifier{
+			hardFn: func(a spec.Assertion) verifier.AssertionResult {
+				return verifier.AssertionResult{AssertionID: a.ID, Kind: a.Kind, Mode: "hard", Verdict: verifier.VerdictFail}
+			},
+		}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond})
+		s := baseSpec([]spec.Step{
+			{
+				ID: "s1", Order: 1, Intent: "Check", DriverTarget: "web", Action: "click",
+				Assertions: []spec.Assertion{
+					{ID: "h1", Mode: "hard", Kind: "text_equals", Expected: "ok"},
+					{ID: "s1", Mode: "soft", Kind: "visual_judge", Expected: "pretty"},
+				},
+			},
+		})
+
+		res, err := r.Execute(context.Background(), s)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if res.FinalState != StateFailRecord || ver.softCalled.Load() != 0 {
+			t.Fatalf("expected Hard fail to short-circuit Soft, got %+v softCalls=%d", res, ver.softCalled.Load())
+		}
+	})
+}

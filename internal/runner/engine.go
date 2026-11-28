@@ -1,0 +1,413 @@
+package runner
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/spec"
+	"github.com/assay-qa/assay/internal/verifier"
+)
+
+const (
+	defaultStepTimeout   = 25 * time.Second
+	defaultProbeTimeout  = 2 * time.Second
+	defaultRetryBackoff  = 250 * time.Millisecond
+	defaultMaxStepRetry  = 2
+	consecutiveWedgedCap = 2
+)
+
+// Options configures a DeterministicRunner execution.
+type Options struct {
+	RunID          string
+	SessionID      string
+	SpecFile       string
+	BaseURL        string
+	Headed         bool
+	SkipSoft       bool
+	DefaultTimeout time.Duration
+	ProbeTimeout   time.Duration
+	RetryBackoff   time.Duration
+}
+
+// DeterministicRunner executes assay.test.v1 specs using the TSD-MOD-04 state machine ($0 LLM on Hard passes).
+type DeterministicRunner struct {
+	driver   driver.Driver
+	verifier verifier.Verifier
+	opts     Options
+}
+
+// NewDeterministicRunner constructs a runner wired to a driver and verifier.
+func NewDeterministicRunner(drv driver.Driver, ver verifier.Verifier, opts Options) *DeterministicRunner {
+	if opts.DefaultTimeout <= 0 {
+		opts.DefaultTimeout = defaultStepTimeout
+	}
+	if opts.ProbeTimeout <= 0 {
+		opts.ProbeTimeout = defaultProbeTimeout
+	}
+	if opts.RetryBackoff <= 0 {
+		opts.RetryBackoff = defaultRetryBackoff
+	}
+	return &DeterministicRunner{
+		driver:   drv,
+		verifier: ver,
+		opts:     opts,
+	}
+}
+
+// Execute runs spec s through INIT_SESSION -> OBSERVE -> ACT -> VERIFY_DELIVERY -> [OBSERVE_RECOVERY] -> VERIFY_HARD -> [JUDGE_SOFT].
+func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (RunResult, error) {
+	started := time.Now()
+	runID := r.opts.RunID
+	if runID == "" {
+		runID = fmt.Sprintf("run_%d", started.UnixNano())
+	}
+	sessionID := r.opts.SessionID
+	if sessionID == "" {
+		sessionID = fmt.Sprintf("assay_%d", started.UnixNano())
+	}
+
+	out := RunResult{
+		RunID:      runID,
+		SpecFile:   r.opts.SpecFile,
+		SessionID:  sessionID,
+		FinalState: StateInitSession,
+	}
+	if s != nil {
+		out.TestID = s.ID
+		out.StepsTotal = len(s.Steps)
+	}
+
+	if r.driver == nil || r.verifier == nil {
+		out.FinalState = StateAborted
+		out.ErrorCode = "ASY-DRV-INFRA"
+		out.Error = "runner requires non-nil driver and verifier"
+		out.DurationMS = time.Since(started).Milliseconds()
+		return out, fmt.Errorf("%s", out.Error)
+	}
+
+	if verrs := spec.Validate(s); len(verrs) > 0 {
+		out.FinalState = StateAborted
+		out.ErrorCode = "ASY-SCHEMA-001"
+		out.Error = verrs[0].Error()
+		out.DurationMS = time.Since(started).Milliseconds()
+		return out, nil
+	}
+
+	for _, st := range s.Steps {
+		if st.DriverTarget != string(r.driver.Target()) {
+			out.FinalState = StateAborted
+			out.ErrorCode = "ASY-DRV-POLICY"
+			out.Error = fmt.Sprintf("step %s targets %q, incompatible with %q driver", st.ID, st.DriverTarget, r.driver.Target())
+			out.DurationMS = time.Since(started).Milliseconds()
+			return out, nil
+		}
+	}
+
+	baseURL := strings.TrimSpace(r.opts.BaseURL)
+	if baseURL == "" && s.Environment != nil && s.Environment.BaseURLVar != "" {
+		baseURL = strings.TrimSpace(os.Getenv(s.Environment.BaseURLVar))
+	}
+
+	if cfgDrv, ok := r.driver.(driver.ConfigurableSessionDriver); ok {
+		cfg := driver.SessionConfig{
+			BaseURL:        baseURL,
+			Headed:         r.opts.Headed,
+			DefaultTimeout: r.opts.DefaultTimeout,
+			ProbeTimeout:   r.opts.ProbeTimeout,
+		}
+		if s.Budget != nil && s.Budget.TimeoutMS > 0 {
+			cfg.DefaultTimeout = time.Duration(s.Budget.TimeoutMS) * time.Millisecond
+		}
+		if s.Environment != nil {
+			cfg.AllowedDomains = s.Environment.AllowedDomains
+			cfg.AuthProfile = s.Environment.AuthProfile
+			cfg.NetworkMocks = s.Environment.NetworkMocks
+		}
+		cfgDrv.ConfigureSession(cfg)
+	}
+
+	if err := r.driver.OpenSession(ctx, sessionID); err != nil {
+		out.FinalState = StateAborted
+		out.ErrorCode = "ASY-DRV-INFRA"
+		out.Error = err.Error()
+		out.DurationMS = time.Since(started).Milliseconds()
+		return out, nil
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = r.driver.CloseSession(closeCtx, sessionID)
+	}()
+
+	maxRetries := defaultMaxStepRetry
+	if s.Budget != nil {
+		maxRetries = s.Budget.MaxStepRetries
+	}
+
+	consecutiveTimeouts := 0
+	for _, step := range s.Steps {
+		stepRes, nextState, err := r.executeOneStep(ctx, s, step, maxRetries, &consecutiveTimeouts)
+		out.Steps = append(out.Steps, stepRes)
+		for _, aRes := range stepRes.Assertions {
+			if aRes.Mode == "soft" && (aRes.CostUSD > 0 || aRes.Verdict == verifier.VerdictAIJudged) {
+				out.LLMCalls++
+				out.LLMCostUSD += aRes.CostUSD
+			}
+		}
+
+		if err != nil {
+			out.FinalState = StateAborted
+			out.ErrorCode = stepRes.ErrorCode
+			if out.ErrorCode == "" {
+				out.ErrorCode = "ASY-DRV-INFRA"
+			}
+			out.Error = err.Error()
+			out.DurationMS = time.Since(started).Milliseconds()
+			return out, nil
+		}
+
+		if !stepRes.Passed {
+			if nextState == StateAborted {
+				out.FinalState = StateAborted
+			} else {
+				out.FinalState = StateFailRecord
+			}
+			out.ErrorCode = stepRes.ErrorCode
+			out.Error = stepRes.Error
+			out.DurationMS = time.Since(started).Milliseconds()
+			return out, nil
+		}
+
+		out.StepsPassed++
+	}
+
+	out.FinalState = StatePassRecord
+	out.Passed = true
+	out.DurationMS = time.Since(started).Milliseconds()
+	return out, nil
+}
+
+func (r *DeterministicRunner) executeOneStep(
+	ctx context.Context,
+	s *spec.TestSpec,
+	step spec.Step,
+	maxRetries int,
+	consecutiveTimeouts *int,
+) (StepResult, State, error) {
+	t0 := time.Now()
+	stepRes := StepResult{
+		StepID: step.ID,
+		Order:  step.Order,
+		Intent: step.Intent,
+		Action: step.Action,
+		State:  StateObserve,
+	}
+
+	stepTimeout := r.opts.DefaultTimeout
+	if s.Budget != nil && s.Budget.TimeoutMS > 0 {
+		stepTimeout = time.Duration(s.Budget.TimeoutMS) * time.Millisecond
+	}
+	if step.TimeoutMS > 0 {
+		stepTimeout = time.Duration(step.TimeoutMS) * time.Millisecond
+	}
+
+	hardAssertions, softAssertions := splitAssertions(step.Assertions)
+	recovered := false
+
+	for {
+		stepRes.State = StateAct
+		actCtx, cancel := context.WithTimeout(ctx, stepTimeout)
+		actRes, err := r.driver.ExecuteStep(actCtx, step)
+		cancel()
+
+		if err != nil {
+			stepRes.State = StateAborted
+			stepRes.ErrorCode = "ASY-DRV-INFRA"
+			stepRes.Error = err.Error()
+			stepRes.DurationMS = time.Since(t0).Milliseconds()
+			return stepRes, StateAborted, err
+		}
+
+		stepRes.State = StateVerifyDelivery
+		if actRes.MatchedBy != "" {
+			stepRes.MatchedBy = actRes.MatchedBy
+		}
+
+		if actRes.OK {
+			*consecutiveTimeouts = 0
+			break
+		}
+
+		if actRes.ErrorCode == "ASY-DRV-POLICY" {
+			stepRes.State = StateAborted
+			stepRes.ErrorCode = actRes.ErrorCode
+			stepRes.Error = actRes.ErrorMsg
+			stepRes.DurationMS = time.Since(t0).Milliseconds()
+			return stepRes, StateAborted, nil
+		}
+
+		if actRes.ErrorCode == "ASY-DRV-TIMEOUT" {
+			*consecutiveTimeouts++
+			if *consecutiveTimeouts >= consecutiveWedgedCap {
+				stepRes.State = StateFailRecord
+				stepRes.ErrorCode = "ASY-DRV-TIMEOUT"
+				stepRes.Error = fmt.Sprintf("page_wedged: %d consecutive driver timeouts (%s)", *consecutiveTimeouts, actRes.ErrorMsg)
+				stepRes.DurationMS = time.Since(t0).Milliseconds()
+				return stepRes, StateFailRecord, nil
+			}
+		} else {
+			*consecutiveTimeouts = 0
+		}
+
+		// ADR-005: never blind-retry when outcome is unknown or retry is unsafe/unknown.
+		if actRes.Disposition.OutcomeUnknown || actRes.Disposition.Retry == driver.RetryUnsafe || actRes.Disposition.Retry == driver.RetryUnknown {
+			stepRes.State = StateObserveRecovery
+			_, _ = r.driver.Snapshot(ctx)
+
+			if len(hardAssertions) > 0 {
+				aResults, hardOK, evalErr := r.evaluateHardAssertions(ctx, hardAssertions)
+				stepRes.Assertions = append(stepRes.Assertions, aResults...)
+				if evalErr == nil && hardOK {
+					recovered = true
+					break
+				}
+			}
+
+			stepRes.State = StateFailRecord
+			stepRes.ErrorCode = actRes.ErrorCode
+			if stepRes.ErrorCode == "" {
+				stepRes.ErrorCode = "ASY-DRV-TIMEOUT"
+			}
+			stepRes.Error = fmt.Sprintf("observe_recovery failed without blind retry: %s", actRes.ErrorMsg)
+			stepRes.DurationMS = time.Since(t0).Milliseconds()
+			return stepRes, StateFailRecord, nil
+		}
+
+		if driver.IsSafeToAutoRetry(actRes.Disposition) && stepRes.RetriesUsed < maxRetries {
+			stepRes.RetriesUsed++
+			if sleepErr := sleepCtx(ctx, r.opts.RetryBackoff); sleepErr != nil {
+				stepRes.State = StateAborted
+				stepRes.ErrorCode = "ASY-DRV-TIMEOUT"
+				stepRes.Error = sleepErr.Error()
+				stepRes.DurationMS = time.Since(t0).Milliseconds()
+				return stepRes, StateAborted, sleepErr
+			}
+			stepRes.State = StateObserve
+			_, _ = r.driver.Snapshot(ctx)
+			continue
+		}
+
+		stepRes.State = StateFailRecord
+		stepRes.ErrorCode = actRes.ErrorCode
+		stepRes.Error = actRes.ErrorMsg
+		stepRes.DurationMS = time.Since(t0).Milliseconds()
+		return stepRes, StateFailRecord, nil
+	}
+
+	if !recovered && len(hardAssertions) > 0 {
+		stepRes.State = StateVerifyHard
+		aResults, hardOK, evalErr := r.evaluateHardAssertions(ctx, hardAssertions)
+		stepRes.Assertions = append(stepRes.Assertions, aResults...)
+		if evalErr != nil {
+			stepRes.State = StateFailRecord
+			stepRes.ErrorCode = "ASY-VERIFY-HARD"
+			stepRes.Error = evalErr.Error()
+			stepRes.DurationMS = time.Since(t0).Milliseconds()
+			return stepRes, StateFailRecord, nil
+		}
+		if !hardOK {
+			stepRes.State = StateFailRecord
+			stepRes.ErrorCode = "ASY-ASSERT-FAIL"
+			stepRes.Error = firstFailedAssertionError(aResults)
+			stepRes.DurationMS = time.Since(t0).Milliseconds()
+			return stepRes, StateFailRecord, nil
+		}
+	}
+
+	if len(softAssertions) > 0 && !r.opts.SkipSoft {
+		stepRes.State = StateJudgeSoft
+		for _, sa := range softAssertions {
+			aRes, evalErr := r.verifier.EvaluateSoft(ctx, sa, "")
+			stepRes.Assertions = append(stepRes.Assertions, aRes)
+			if evalErr != nil {
+				stepRes.State = StateFailRecord
+				stepRes.ErrorCode = "ASY-ASSERT-SOFT"
+				stepRes.Error = evalErr.Error()
+				stepRes.DurationMS = time.Since(t0).Milliseconds()
+				return stepRes, StateFailRecord, nil
+			}
+			if aRes.Verdict != verifier.VerdictPass && aRes.Verdict != verifier.VerdictAIJudged {
+				stepRes.State = StateFailRecord
+				stepRes.ErrorCode = "ASY-ASSERT-SOFT"
+				if aRes.Error != "" {
+					stepRes.Error = aRes.Error
+				} else {
+					stepRes.Error = fmt.Sprintf("soft assertion %s returned %s", sa.ID, aRes.Verdict)
+				}
+				stepRes.DurationMS = time.Since(t0).Milliseconds()
+				return stepRes, StateFailRecord, nil
+			}
+		}
+	}
+
+	stepRes.Passed = true
+	stepRes.State = StatePassRecord
+	stepRes.DurationMS = time.Since(t0).Milliseconds()
+	return stepRes, StatePassRecord, nil
+}
+
+func (r *DeterministicRunner) evaluateHardAssertions(ctx context.Context, assertions []spec.Assertion) ([]verifier.AssertionResult, bool, error) {
+	results := make([]verifier.AssertionResult, 0, len(assertions))
+	for _, a := range assertions {
+		res, err := r.verifier.EvaluateHard(ctx, a)
+		results = append(results, res)
+		if err != nil {
+			return results, false, err
+		}
+		if res.Verdict != verifier.VerdictPass {
+			return results, false, nil
+		}
+	}
+	return results, true, nil
+}
+
+func splitAssertions(all []spec.Assertion) (hard []spec.Assertion, soft []spec.Assertion) {
+	for _, a := range all {
+		if a.Mode == "soft" {
+			soft = append(soft, a)
+		} else {
+			hard = append(hard, a)
+		}
+	}
+	return hard, soft
+}
+
+func firstFailedAssertionError(results []verifier.AssertionResult) string {
+	for _, r := range results {
+		if r.Verdict != verifier.VerdictPass {
+			if r.Error != "" {
+				return fmt.Sprintf("assertion %s (%s) failed: %s", r.AssertionID, r.Kind, r.Error)
+			}
+			return fmt.Sprintf("assertion %s (%s) failed: expected=%q actual=%q", r.AssertionID, r.Kind, r.Expected, r.Actual)
+		}
+	}
+	return "hard assertion failed"
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}

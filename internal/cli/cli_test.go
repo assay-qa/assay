@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
 )
@@ -260,5 +261,72 @@ func TestGCCommand(t *testing.T) {
 	}
 	if rep.Removed != 2 || rep.Keep != 2 {
 		t.Fatalf("unexpected GCReport: %+v", rep)
+	}
+}
+
+func TestTriageCommandAndRunWithTriage(t *testing.T) {
+	evBase := t.TempDir()
+	bundleDir := filepath.Join(evBase, "run_99", "tst_checkout")
+	if err := os.MkdirAll(filepath.Join(bundleDir, "steps", "step_1"), 0o755); err != nil {
+		t.Fatalf("mkdir bundle: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(bundleDir, "steps", "step_1", "snapshot-diff.txt"), []byte("- button \"Apply\""), 0o600)
+	_ = os.WriteFile(filepath.Join(bundleDir, "network.scrubbed.har"), []byte(`{"log":{"entries":[{"request":{"method":"POST","url":"http://127.0.0.1/api/promo"},"response":{"status":500}}]}}`), 0o600)
+	m := &evidence.Manifest{
+		SchemaVersion:   evidence.SchemaVersionV1,
+		RunID:           "run_99",
+		TestID:          "tst_checkout",
+		ScrubbedHARPath: "network.scrubbed.har",
+		RedactionSummary: evidence.RedactionSummary{
+			RedactionVerified: true,
+		},
+		StepOffsets: []evidence.StepOffset{{StepID: "step_1", SnapshotDiffPath: "steps/step_1/snapshot-diff.txt"}},
+	}
+	if err := evidence.SaveManifest(filepath.Join(bundleDir, "evidence.manifest.json"), m); err != nil {
+		t.Fatalf("SaveManifest: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := ExecuteWithDeps([]string{"triage", "--evidence-dir", evBase, "--json", "run_99"}, &out, &errBuf, Dependencies{})
+	if code != ExitOK {
+		t.Fatalf("expected exit 0 from assay triage, got %d (stderr=%s)", code, errBuf.String())
+	}
+	var trRep TriageCLIReport
+	if err := json.Unmarshal(out.Bytes(), &trRep); err != nil {
+		t.Fatalf("decode TriageCLIReport: %v", err)
+	}
+	if len(trRep.Results) != 1 || trRep.Results[0].Outcome.Report.Category != "PRODUCT_BUG" {
+		t.Fatalf("unexpected triage result: %+v", trRep)
+	}
+
+	// Test `assay run --triage --json` on a failing run.
+	out.Reset()
+	errBuf.Reset()
+	validPath := filepath.Join("..", "..", "examples", "web-checkout-promo.assay.json")
+	deps := Dependencies{
+		RunnerFactory: func(RunConfig) (runner.Runner, error) {
+			return &stubRunner{
+				res: runner.RunResult{
+					RunID:                "run_99",
+					TestID:               "tst_checkout",
+					FinalState:           runner.StateFailRecord,
+					Passed:               false,
+					ErrorCode:            "ASY-RUN-LOCATOR",
+					Error:                "all locators failed",
+					EvidenceManifestPath: filepath.Join(bundleDir, "evidence.manifest.json"),
+				},
+			}, nil
+		},
+	}
+	code = ExecuteWithDeps([]string{"run", "--triage", "--json", validPath}, &out, &errBuf, deps)
+	if code != ExitTestFail {
+		t.Fatalf("expected exit %d, got %d", ExitTestFail, code)
+	}
+	var runRep RunReport
+	if err := json.Unmarshal(out.Bytes(), &runRep); err != nil {
+		t.Fatalf("decode RunReport: %v", err)
+	}
+	if len(runRep.TriageResults) != 1 {
+		t.Fatalf("expected TriageResults populated on failed run, got %+v", runRep)
 	}
 }

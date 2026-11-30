@@ -23,12 +23,15 @@ const (
 // AssertionResult captures pass/fail state, cited evidence, and LLM cost accounting.
 type AssertionResult struct {
 	AssertionID      string   `json:"assertionId"`
+	Kind             string   `json:"kind,omitempty"`
 	Mode             string   `json:"mode"`
 	Verdict          Verdict  `json:"verdict"`
 	Confidence       *float64 `json:"confidence,omitempty"`
 	CitedEvidenceIDs []string `json:"citedEvidenceIds,omitempty"`
 	Actual           string   `json:"actual,omitempty"`
 	Expected         string   `json:"expected,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	DurationMS       int64    `json:"durationMs,omitempty"`
 	CostUSD          float64  `json:"costUsd"`
 }
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os/exec"
 
+	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/version"
 )
 
@@ -20,9 +21,13 @@ const (
 	ExitQuarantinedOnly = 3
 )
 
-// Dependencies injects host lookups for deterministic testing.
+// RunnerFactory constructs a runner.Runner for `assay run` (overrideable in unit tests).
+type RunnerFactory func(cfg RunConfig) (runner.Runner, error)
+
+// Dependencies injects host lookups and runner factories for deterministic testing.
 type Dependencies struct {
-	LookPath LookPathFunc
+	LookPath      LookPathFunc
+	RunnerFactory RunnerFactory
 }
 
 // Execute runs the assay CLI with args and returns a canonical exit code (0..3).
@@ -51,7 +56,9 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runDoctor(rest, stdout, stderr, deps.LookPath)
 	case "validate":
 		return runValidate(rest, stdout, stderr)
-	case "init", "studio", "run", "triage", "heal", "coverage", "eval":
+	case "run":
+		return runSpecs(rest, stdout, stderr, deps)
+	case "init", "studio", "triage", "heal", "coverage", "eval":
 		fmt.Fprintf(stderr, "assay %s: not yet implemented in Phase 0 skeleton (planned for Phase 1)\n", cmd)
 		return ExitConfigOrInfra
 	default:
@@ -90,6 +97,7 @@ Usage:
 
 Available Commands:
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
+  run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)
   validate    Validate one or more *.assay.json specs against assay.test.v1
   version     Print Assay CLI version metadata
   help        Show this help message
@@ -97,7 +105,6 @@ Available Commands:
 Planned Phase 1 Commands:
   init        Scaffold assay.config.json, tests/, and CI workflow
   studio      Launch local Authoring Studio & authenticated WS proxy (ADR-011)
-  run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)
   triage      Classify failed Evidence Bundles with ROLE-05
   heal        Propose approval-gated JSON Patch repairs with ROLE-06
   coverage    Compute AC coverage matrix (ROLE-07 + acRefs)

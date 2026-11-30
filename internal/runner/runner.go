@@ -43,20 +43,21 @@ type StepResult struct {
 
 // RunResult summarizes a completed deterministic or AI-triaged spec run.
 type RunResult struct {
-	RunID       string       `json:"runId"`
-	TestID      string       `json:"testId"`
-	SpecFile    string       `json:"specFile,omitempty"`
-	SessionID   string       `json:"sessionId,omitempty"`
-	FinalState  State        `json:"finalState"`
-	Passed      bool         `json:"passed"`
-	LLMCalls    int          `json:"llmCalls"`
-	LLMCostUSD  float64      `json:"llmCostUsd"`
-	StepsPassed int          `json:"stepsPassed"`
-	StepsTotal  int          `json:"stepsTotal"`
-	DurationMS  int64        `json:"durationMs"`
-	ErrorCode   string       `json:"errorCode,omitempty"`
-	Error       string       `json:"error,omitempty"`
-	Steps       []StepResult `json:"steps,omitempty"`
+	RunID                string       `json:"runId"`
+	TestID               string       `json:"testId"`
+	SpecFile             string       `json:"specFile,omitempty"`
+	SessionID            string       `json:"sessionId,omitempty"`
+	FinalState           State        `json:"finalState"`
+	Passed               bool         `json:"passed"`
+	LLMCalls             int          `json:"llmCalls"`
+	LLMCostUSD           float64      `json:"llmCostUsd"`
+	StepsPassed          int          `json:"stepsPassed"`
+	StepsTotal           int          `json:"stepsTotal"`
+	DurationMS           int64        `json:"durationMs"`
+	EvidenceManifestPath string       `json:"evidenceManifestPath,omitempty"`
+	ErrorCode            string       `json:"errorCode,omitempty"`
+	Error                string       `json:"error,omitempty"`
+	Steps                []StepResult `json:"steps,omitempty"`
 }
 
 // Runner executes validated assay.test.v1 specs without calling LLMs on Hard passes (ADR-001).

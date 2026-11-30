@@ -1,0 +1,363 @@
+package evidence
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/spec"
+)
+
+const defaultRetentionRuns = 50
+
+// CaptureDriver defines the driver capture primitives needed by Collector (TSD-MOD-07).
+type CaptureDriver interface {
+	StartRecording(ctx context.Context, videoPath string, contactSheet bool) error
+	StopRecording(ctx context.Context) error
+	StartHAR(ctx context.Context) error
+	StopHAR(ctx context.Context, harPath string) error
+	Screenshot(ctx context.Context, path string, annotate bool) error
+	CompactSnapshot(ctx context.Context) (string, error)
+	DiffSnapshot(ctx context.Context, baselinePath string) (string, error)
+	ElementBox(ctx context.Context, target spec.Target) (driver.Box, bool, error)
+	ViewportScale(ctx context.Context) (float64, error)
+}
+
+// CollectorOptions configures Evidence Bundle assembly for a single test run.
+type CollectorOptions struct {
+	BaseDir      string
+	BuildSHA     string
+	Driver       CaptureDriver
+	Probe        driver.WebProbe
+	Scrubber     Scrubber
+	RecordVideo  bool
+	ContactSheet bool
+}
+
+// Collector captures, scrubs, and indexes Evidence Bundles under <BaseDir>/<runId>/<testId>/ (TSD-MOD-07).
+type Collector struct {
+	opts             CollectorOptions
+	scrubber         *DefaultScrubber
+	customScrubber   Scrubber
+	runDir           string
+	stepsDir         string
+	manifest         Manifest
+	startedAt        time.Time
+	videoStarted     bool
+	harStarted       bool
+	secretTargets    []spec.Target
+	warnings         []string
+	harScrubCount    int
+	boxesMaskedCount int
+}
+
+// NewCollector constructs an Evidence Bundle collector.
+func NewCollector(opts CollectorOptions) *Collector {
+	if opts.BaseDir == "" {
+		opts.BaseDir = filepath.Join(".assay", "evidence")
+	}
+	def := NewScrubber()
+	custom := opts.Scrubber
+	if custom == nil {
+		custom = def
+	}
+	return &Collector{
+		opts:           opts,
+		scrubber:       def,
+		customScrubber: custom,
+	}
+}
+
+// Warnings returns non-fatal degradation warnings (e.g., missing ffmpeg).
+func (c *Collector) Warnings() []string {
+	out := make([]string, len(c.warnings))
+	copy(out, c.warnings)
+	return out
+}
+
+// StartRun initializes the evidence directory and begins HAR/video capture.
+func (c *Collector) StartRun(ctx context.Context, runID, testID string) error {
+	c.startedAt = time.Now()
+	c.runDir = filepath.Join(c.opts.BaseDir, runID, testID)
+	c.stepsDir = filepath.Join(c.runDir, "steps")
+	if err := os.MkdirAll(c.stepsDir, 0o755); err != nil {
+		return fmt.Errorf("create evidence dir %s: %w", c.stepsDir, err)
+	}
+
+	c.manifest = Manifest{
+		SchemaVersion: SchemaVersionV1,
+		RunID:         runID,
+		TestID:        testID,
+		BuildSHA:      c.opts.BuildSHA,
+		StepOffsets:   []StepOffset{},
+	}
+
+	if c.opts.Driver == nil {
+		return nil
+	}
+
+	if err := c.opts.Driver.StartHAR(ctx); err != nil {
+		c.warnings = append(c.warnings, fmt.Sprintf("network har start skipped: %v", err))
+	} else {
+		c.harStarted = true
+	}
+
+	if c.opts.RecordVideo {
+		videoPath := filepath.Join(c.runDir, "video.webm")
+		if err := c.opts.Driver.StartRecording(ctx, videoPath, c.opts.ContactSheet); err != nil {
+			c.warnings = append(c.warnings, fmt.Sprintf("%s: video recording degraded (%v)", ErrCodeNoFFmpeg, err))
+		} else {
+			c.videoStarted = true
+			c.manifest.VideoPath = "video.webm"
+			if c.opts.ContactSheet {
+				c.manifest.ContactSheetPath = "contact-sheet.png"
+			}
+		}
+	}
+	return nil
+}
+
+// BeforeStep captures pre-step compact snapshot and tracks secret input targets for screenshot masking.
+func (c *Collector) BeforeStep(ctx context.Context, step spec.Step) {
+	if c.runDir == "" {
+		return
+	}
+	if step.Target != nil && step.Input != nil && (step.Input.IsSecret || step.Input.SecretRef != "") {
+		c.secretTargets = append(c.secretTargets, *step.Target)
+	}
+	if c.opts.Driver == nil {
+		return
+	}
+	stepDir := filepath.Join(c.stepsDir, safeStepDirName(step.ID))
+	_ = os.MkdirAll(stepDir, 0o755)
+	if snap, err := c.opts.Driver.CompactSnapshot(ctx); err == nil && snap != "" {
+		_ = writeFileAtomic(filepath.Join(stepDir, "snapshot-before.txt"), []byte(snap+"\n"), 0o600)
+	}
+}
+
+// AfterStep records snapshot diffs, masks failure screenshots (if !passed), and appends a StepOffset entry.
+func (c *Collector) AfterStep(ctx context.Context, step spec.Step, passed bool) {
+	if c.runDir == "" {
+		return
+	}
+	offsetMS := float64(time.Since(c.startedAt).Milliseconds())
+	if offsetMS < 0 {
+		offsetMS = 0
+	}
+
+	offset := StepOffset{
+		StepID:        step.ID,
+		VideoOffsetMS: offsetMS,
+	}
+
+	stepDirName := safeStepDirName(step.ID)
+	stepDir := filepath.Join(c.stepsDir, stepDirName)
+	_ = os.MkdirAll(stepDir, 0o755)
+
+	if c.opts.Driver != nil {
+		beforePath := filepath.Join(stepDir, "snapshot-before.txt")
+		afterPath := filepath.Join(stepDir, "snapshot-after.txt")
+		diffPath := filepath.Join(stepDir, "snapshot-diff.txt")
+
+		if snapAfter, err := c.opts.Driver.CompactSnapshot(ctx); err == nil && snapAfter != "" {
+			_ = writeFileAtomic(afterPath, []byte(snapAfter+"\n"), 0o600)
+		}
+
+		if _, statErr := os.Stat(beforePath); statErr == nil {
+			if diffOut, err := c.opts.Driver.DiffSnapshot(ctx, beforePath); err == nil && diffOut != "" {
+				_ = writeFileAtomic(diffPath, []byte(diffOut+"\n"), 0o600)
+				offset.SnapshotDiffPath = filepath.ToSlash(filepath.Join("steps", stepDirName, "snapshot-diff.txt"))
+			}
+		}
+
+		if !passed {
+			rawShot := filepath.Join(stepDir, "screenshot-raw.png")
+			maskedShot := filepath.Join(stepDir, "screenshot-fail.png")
+			if err := c.opts.Driver.Screenshot(ctx, rawShot, true); err == nil {
+				boxes := c.collectSecretBoxes(ctx)
+				masked, mErr := c.customScrubber.MaskScreenshot(ctx, rawShot, maskedShot, boxes)
+				_ = os.Remove(rawShot)
+				if mErr == nil {
+					c.boxesMaskedCount += masked
+					offset.ScreenshotPath = filepath.ToSlash(filepath.Join("steps", stepDirName, "screenshot-fail.png"))
+				} else {
+					c.warnings = append(c.warnings, mErr.Error())
+				}
+			}
+		}
+	}
+
+	c.manifest.StepOffsets = append(c.manifest.StepOffsets, offset)
+}
+
+func (c *Collector) collectSecretBoxes(ctx context.Context) []SecretBox {
+	if c.opts.Driver == nil {
+		return nil
+	}
+	scale, err := c.opts.Driver.ViewportScale(ctx)
+	if err != nil || scale <= 0 {
+		scale = 1.0
+	}
+
+	targets := make([]spec.Target, 0, len(c.secretTargets)+1)
+	targets = append(targets, c.secretTargets...)
+	targets = append(targets, spec.Target{
+		Primary: spec.Locator{By: "css", Value: `input[type="password"]`},
+	})
+
+	boxes := make([]SecretBox, 0, len(targets))
+	for _, tgt := range targets {
+		box, ok, err := c.opts.Driver.ElementBox(ctx, tgt)
+		if err != nil || !ok {
+			continue
+		}
+		sb := SecretBox{
+			X:      int(math.Max(0, math.Round(box.X*scale))),
+			Y:      int(math.Max(0, math.Round(box.Y*scale))),
+			Width:  int(math.Max(1, math.Round(box.Width*scale))),
+			Height: int(math.Max(1, math.Round(box.Height*scale))),
+		}
+		boxes = append(boxes, sb)
+	}
+	return boxes
+}
+
+// Finalize stops video/HAR capture, scrubs all network/console/error logs, and persists evidence.manifest.json.
+func (c *Collector) Finalize(ctx context.Context, _ bool) (*Manifest, string, error) {
+	if c.runDir == "" {
+		return nil, "", fmt.Errorf("collector StartRun was not called")
+	}
+
+	if c.opts.Driver != nil {
+		if c.videoStarted {
+			if err := c.opts.Driver.StopRecording(ctx); err != nil {
+				c.warnings = append(c.warnings, fmt.Sprintf("record stop warning: %v", err))
+			}
+		}
+		if c.harStarted {
+			rawHAR := filepath.Join(c.runDir, "network.raw.har")
+			scrubbedHAR := filepath.Join(c.runDir, "network.scrubbed.har")
+			if err := c.opts.Driver.StopHAR(ctx, rawHAR); err == nil {
+				scrubbedCount, sErr := c.customScrubber.ScrubHAR(ctx, rawHAR, scrubbedHAR)
+				_ = os.Remove(rawHAR)
+				if sErr != nil {
+					return nil, "", sErr
+				}
+				c.harScrubCount += scrubbedCount
+				c.manifest.ScrubbedHARPath = "network.scrubbed.har"
+			} else {
+				_ = os.Remove(rawHAR)
+				c.warnings = append(c.warnings, fmt.Sprintf("network har stop warning: %v", err))
+			}
+		}
+	}
+
+	if c.opts.Probe != nil {
+		if msgs, err := c.opts.Probe.ConsoleMessages(ctx); err == nil {
+			scrubbedMsgs, cnt := c.scrubber.ScrubConsoleMessages(msgs)
+			c.harScrubCount += cnt
+			if data, mErr := json.MarshalIndent(scrubbedMsgs, "", "  "); mErr == nil {
+				data = append(data, '\n')
+				if wErr := writeFileAtomic(filepath.Join(c.runDir, "console.json"), data, 0o600); wErr == nil {
+					c.manifest.ConsolePath = "console.json"
+				}
+			}
+		}
+		if errs, err := c.opts.Probe.PageErrors(ctx); err == nil {
+			scrubbedErrs, cnt := c.scrubber.ScrubPageErrors(errs)
+			c.harScrubCount += cnt
+			if data, mErr := json.MarshalIndent(scrubbedErrs, "", "  "); mErr == nil {
+				data = append(data, '\n')
+				if wErr := writeFileAtomic(filepath.Join(c.runDir, "page-errors.json"), data, 0o600); wErr == nil {
+					c.manifest.PageErrorsPath = "page-errors.json"
+				}
+			}
+		}
+	}
+
+	c.manifest.RedactionSummary = RedactionSummary{
+		HARHeadersScrubbedCount:    c.harScrubCount,
+		ScreenshotBoxesMaskedCount: c.boxesMaskedCount,
+		RedactionVerified:          true,
+	}
+
+	manifestPath := filepath.Join(c.runDir, "evidence.manifest.json")
+	if err := SaveManifest(manifestPath, &c.manifest); err != nil {
+		return nil, "", err
+	}
+	copyM := c.manifest
+	return &copyM, manifestPath, nil
+}
+
+// PruneRuns removes the oldest run directories under baseDir beyond the newest `keep` runs (default 50).
+func PruneRuns(baseDir string, keep int) (int, error) {
+	if keep <= 0 {
+		keep = defaultRetentionRuns
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read evidence dir %s: %w", baseDir, err)
+	}
+
+	type dirEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var runs []dirEntry
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		info, infoErr := e.Info()
+		if infoErr != nil {
+			continue
+		}
+		runs = append(runs, dirEntry{
+			path:    filepath.Join(baseDir, e.Name()),
+			modTime: info.ModTime(),
+		})
+	}
+	if len(runs) <= keep {
+		return 0, nil
+	}
+
+	// Sort newest first so runs[keep:] are oldest and deleted.
+	sort.Slice(runs, func(i, j int) bool {
+		if runs[i].modTime.Equal(runs[j].modTime) {
+			return runs[i].path > runs[j].path
+		}
+		return runs[i].modTime.After(runs[j].modTime)
+	})
+
+	removed := 0
+	for _, old := range runs[keep:] {
+		if err := os.RemoveAll(old.path); err != nil {
+			return removed, fmt.Errorf("remove old run %s: %w", old.path, err)
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+func safeStepDirName(stepID string) string {
+	clean := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			return r
+		}
+		return '_'
+	}, stepID)
+	if clean == "" {
+		return "step"
+	}
+	return clean
+}

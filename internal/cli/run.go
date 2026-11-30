@@ -18,13 +18,14 @@ import (
 
 // RunConfig carries per-spec runtime options passed to RunnerFactory.
 type RunConfig struct {
-	BaseURL        string
-	Headed         bool
-	Timeout        time.Duration
-	SessionID      string
-	SpecFile       string
-	SkipSoft       bool
-	BrowserBinary  string
+	BaseURL       string
+	Headed        bool
+	Timeout       time.Duration
+	SessionID     string
+	SpecFile      string
+	SkipSoft      bool
+	EvidenceDir   string
+	BrowserBinary string
 }
 
 // RunReport aggregates deterministic execution results across one or more specs.
@@ -49,6 +50,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	timeoutMS := fs.Int("timeout", 25000, "Default per-step timeout in milliseconds")
 	session := fs.String("session", "", "Session ID prefix for browser isolation")
 	skipSoft := fs.Bool("skip-soft", false, "Skip soft assertions during deterministic replay")
+	evidenceDir := fs.String("evidence-dir", "", "Directory to write scrubbed Evidence Bundles (default disabled when empty)")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -57,7 +59,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -157,6 +159,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			SessionID:     sid,
 			SpecFile:      item.path,
 			SkipSoft:      *skipSoft,
+			EvidenceDir:   strings.TrimSpace(*evidenceDir),
 			BrowserBinary: browserBin,
 		}
 		r, rErr := factory(cfg)
@@ -246,6 +249,7 @@ func defaultBrowserRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 		BaseURL:        cfg.BaseURL,
 		Headed:         cfg.Headed,
 		SkipSoft:       cfg.SkipSoft,
+		EvidenceDir:    cfg.EvidenceDir,
 		DefaultTimeout: cfg.Timeout,
 	})
 	return r, nil

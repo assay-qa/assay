@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/spec"
 	"github.com/assay-qa/assay/internal/verifier"
 )
@@ -20,17 +21,27 @@ const (
 	consecutiveWedgedCap = 2
 )
 
+// EvidenceRecorder captures scrubbed Evidence Bundles during a runner execution.
+type EvidenceRecorder interface {
+	StartRun(ctx context.Context, runID, testID string) error
+	BeforeStep(ctx context.Context, step spec.Step)
+	AfterStep(ctx context.Context, step spec.Step, passed bool)
+	Finalize(ctx context.Context, passed bool) (*evidence.Manifest, string, error)
+}
+
 // Options configures a DeterministicRunner execution.
 type Options struct {
-	RunID          string
-	SessionID      string
-	SpecFile       string
-	BaseURL        string
-	Headed         bool
-	SkipSoft       bool
-	DefaultTimeout time.Duration
-	ProbeTimeout   time.Duration
-	RetryBackoff   time.Duration
+	RunID            string
+	SessionID        string
+	SpecFile         string
+	BaseURL          string
+	Headed           bool
+	SkipSoft         bool
+	EvidenceDir      string
+	EvidenceRecorder EvidenceRecorder
+	DefaultTimeout   time.Duration
+	ProbeTimeout     time.Duration
+	RetryBackoff     time.Duration
 }
 
 // DeterministicRunner executes assay.test.v1 specs using the TSD-MOD-04 state machine ($0 LLM on Hard passes).
@@ -59,7 +70,7 @@ func NewDeterministicRunner(drv driver.Driver, ver verifier.Verifier, opts Optio
 }
 
 // Execute runs spec s through INIT_SESSION -> OBSERVE -> ACT -> VERIFY_DELIVERY -> [OBSERVE_RECOVERY] -> VERIFY_HARD -> [JUDGE_SOFT].
-func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (RunResult, error) {
+func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (out RunResult, retErr error) {
 	started := time.Now()
 	runID := r.opts.RunID
 	if runID == "" {
@@ -70,7 +81,7 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (Ru
 		sessionID = fmt.Sprintf("assay_%d", started.UnixNano())
 	}
 
-	out := RunResult{
+	out = RunResult{
 		RunID:      runID,
 		SpecFile:   r.opts.SpecFile,
 		SessionID:  sessionID,
@@ -143,6 +154,36 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (Ru
 		_ = r.driver.CloseSession(closeCtx, sessionID)
 	}()
 
+	rec := r.resolveEvidenceRecorder()
+	if rec != nil {
+		if err := rec.StartRun(ctx, runID, s.ID); err != nil {
+			out.FinalState = StateAborted
+			out.ErrorCode = "ASY-DRV-INFRA"
+			out.Error = fmt.Sprintf("start evidence collector: %v", err)
+			out.DurationMS = time.Since(started).Milliseconds()
+			return out, nil
+		}
+		defer func() {
+			finCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, manifestPath, fErr := rec.Finalize(finCtx, out.Passed)
+			if fErr != nil {
+				out.Passed = false
+				if out.FinalState == StatePassRecord {
+					out.FinalState = StateFailRecord
+				}
+				if out.ErrorCode == "" {
+					out.ErrorCode = evidence.ErrCodeRedaction
+				}
+				if out.Error == "" {
+					out.Error = fErr.Error()
+				}
+			} else if manifestPath != "" {
+				out.EvidenceManifestPath = manifestPath
+			}
+		}()
+	}
+
 	maxRetries := defaultMaxStepRetry
 	if s.Budget != nil {
 		maxRetries = s.Budget.MaxStepRetries
@@ -150,7 +191,13 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (Ru
 
 	consecutiveTimeouts := 0
 	for _, step := range s.Steps {
+		if rec != nil {
+			rec.BeforeStep(ctx, step)
+		}
 		stepRes, nextState, err := r.executeOneStep(ctx, s, step, maxRetries, &consecutiveTimeouts)
+		if rec != nil {
+			rec.AfterStep(ctx, step, stepRes.Passed && err == nil)
+		}
 		out.Steps = append(out.Steps, stepRes)
 		for _, aRes := range stepRes.Assertions {
 			if aRes.Mode == "soft" && (aRes.CostUSD > 0 || aRes.Verdict == verifier.VerdictAIJudged) {
@@ -189,6 +236,22 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (Ru
 	out.Passed = true
 	out.DurationMS = time.Since(started).Milliseconds()
 	return out, nil
+}
+
+func (r *DeterministicRunner) resolveEvidenceRecorder() EvidenceRecorder {
+	if r.opts.EvidenceRecorder != nil {
+		return r.opts.EvidenceRecorder
+	}
+	if strings.TrimSpace(r.opts.EvidenceDir) == "" {
+		return nil
+	}
+	capDrv, _ := r.driver.(evidence.CaptureDriver)
+	probe, _ := r.driver.(driver.WebProbe)
+	return evidence.NewCollector(evidence.CollectorOptions{
+		BaseDir: r.opts.EvidenceDir,
+		Driver:  capDrv,
+		Probe:   probe,
+	})
 }
 
 func (r *DeterministicRunner) executeOneStep(

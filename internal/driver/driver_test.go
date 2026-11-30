@@ -316,3 +316,59 @@ func TestWebProbeMethods(t *testing.T) {
 		t.Fatalf("PageErrors unexpected: %+v err=%v", errs, err)
 	}
 }
+
+func TestEvidenceCaptureMethods(t *testing.T) {
+	var calls [][]string
+	drv := NewBrowserDriver(WithCommandRunner(func(ctx context.Context, binary string, args []string, env []string) (CommandOutput, error) {
+		calls = append(calls, args)
+		switch {
+		case hasArg(args, "diff") && hasArg(args, "snapshot"):
+			if hasArg(args, "-i") {
+				t.Fatalf("diff snapshot must NOT pass -i (unsupported by agent-browser@0.43.0): %v", args)
+			}
+			if !hasArg(args, "-c") || !hasArg(args, "--baseline") {
+				t.Fatalf("diff snapshot expected -c --baseline, got %v", args)
+			}
+			return CommandOutput{Stdout: `{"success":true,"data":{"diff":"+ button \"Apply Discount\""}}`}, nil
+		case hasArg(args, "snapshot") && hasArg(args, "-c"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"snapshot":"- button \"Apply\""}}`}, nil
+		case hasArg(args, "get") && hasArg(args, "count"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"count":1}}`}, nil
+		case hasArg(args, "get") && hasArg(args, "box"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"box":{"x":120,"y":240,"width":180,"height":36}}}`}, nil
+		case hasArg(args, "eval"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"result":2}}`}, nil
+		default:
+			return CommandOutput{Stdout: `{"success":true,"data":{}}`}, nil
+		}
+	}))
+	_ = drv.OpenSession(context.Background(), "s-evid")
+	calls = nil
+
+	ctx := context.Background()
+	if err := drv.StartHAR(ctx); err != nil {
+		t.Fatalf("StartHAR: %v", err)
+	}
+	if err := drv.StopHAR(ctx, "/tmp/raw.har"); err != nil {
+		t.Fatalf("StopHAR: %v", err)
+	}
+	snap, err := drv.CompactSnapshot(ctx)
+	if err != nil || !strings.Contains(snap, "Apply") {
+		t.Fatalf("CompactSnapshot unexpected: %q err=%v", snap, err)
+	}
+	diff, err := drv.DiffSnapshot(ctx, "/tmp/before.txt")
+	if err != nil || !strings.Contains(diff, "Apply Discount") {
+		t.Fatalf("DiffSnapshot unexpected: %q err=%v", diff, err)
+	}
+	box, ok, err := drv.ElementBox(ctx, spec.Target{Primary: spec.Locator{By: "testid", Value: "secret-pin"}})
+	if err != nil || !ok || box.Width != 180 {
+		t.Fatalf("ElementBox unexpected: %+v ok=%v err=%v", box, ok, err)
+	}
+	scale, err := drv.ViewportScale(ctx)
+	if err != nil || scale != 2.0 {
+		t.Fatalf("ViewportScale unexpected: %v err=%v", scale, err)
+	}
+	if len(calls) < 6 {
+		t.Fatalf("expected >= 6 capture calls, got %d", len(calls))
+	}
+}

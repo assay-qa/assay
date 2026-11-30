@@ -220,4 +220,45 @@ func TestRunCommandUnit(t *testing.T) {
 			t.Fatalf("expected exit %d, got %d", ExitConfigOrInfra, code)
 		}
 	})
+
+	t.Run("forwards_evidence_dir_flag", func(t *testing.T) {
+		var gotEvidenceDir string
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			RunnerFactory: func(cfg RunConfig) (runner.Runner, error) {
+				gotEvidenceDir = cfg.EvidenceDir
+				return &stubRunner{
+					res: runner.RunResult{
+						FinalState:           runner.StatePassRecord,
+						Passed:               true,
+						EvidenceManifestPath: filepath.Join(cfg.EvidenceDir, "run_1", "tst", "evidence.manifest.json"),
+					},
+				}, nil
+			},
+		}
+		evDir := filepath.Join(t.TempDir(), "ev")
+		code := ExecuteWithDeps([]string{"run", "--json", "--evidence-dir", evDir, validPath}, &out, &errBuf, deps)
+		if code != ExitOK || gotEvidenceDir != evDir {
+			t.Fatalf("expected exit 0 and EvidenceDir=%q, got code=%d got=%q", evDir, code, gotEvidenceDir)
+		}
+	})
+}
+
+func TestGCCommand(t *testing.T) {
+	base := t.TempDir()
+	for i := 0; i < 4; i++ {
+		_ = os.MkdirAll(filepath.Join(base, strings.Repeat("r", i+1)), 0o755)
+	}
+	var out, errBuf bytes.Buffer
+	code := ExecuteWithDeps([]string{"gc", "--evidence-dir", base, "--keep", "2", "--json"}, &out, &errBuf, Dependencies{})
+	if code != ExitOK {
+		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	var rep GCReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("decode GCReport: %v", err)
+	}
+	if rep.Removed != 2 || rep.Keep != 2 {
+		t.Fatalf("unexpected GCReport: %+v", rep)
+	}
 }

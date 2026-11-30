@@ -3,6 +3,7 @@ package driver
 
 import (
 	"context"
+	"time"
 
 	"github.com/assay-qa/assay/internal/spec"
 )
@@ -33,14 +34,60 @@ type Disposition struct {
 	OutcomeUnknown bool        `json:"outcomeUnknown,omitempty"`
 }
 
+// LocatorAttempt records a single locator resolution probe or action attempt (ADR-004).
+type LocatorAttempt struct {
+	Label  string `json:"label"`
+	By     string `json:"by"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
 // ActionResult normalizes browser and desktop driver command outcomes.
 type ActionResult struct {
-	OK          bool        `json:"ok"`
-	Snapshot    string      `json:"snapshot,omitempty"`
-	ErrorCode   string      `json:"errorCode,omitempty"`
-	ErrorMsg    string      `json:"errorMsg,omitempty"`
-	Disposition Disposition `json:"disposition"`
-	Artifacts   []string    `json:"artifacts,omitempty"`
+	OK             bool             `json:"ok"`
+	Snapshot       string           `json:"snapshot,omitempty"`
+	ErrorCode      string           `json:"errorCode,omitempty"`
+	ErrorMsg       string           `json:"errorMsg,omitempty"`
+	Disposition    Disposition      `json:"disposition"`
+	Artifacts      []string         `json:"artifacts,omitempty"`
+	MatchedBy      string           `json:"matchedBy,omitempty"`
+	MatchedLocator *spec.Locator    `json:"matchedLocator,omitempty"`
+	Attempts       []LocatorAttempt `json:"attempts,omitempty"`
+	DurationMS     int64            `json:"durationMs,omitempty"`
+	Data           map[string]any   `json:"data,omitempty"`
+}
+
+// SessionConfig supplies pre-navigation containment, mocks, and runtime options for a driver session.
+type SessionConfig struct {
+	BaseURL        string             `json:"baseUrl,omitempty"`
+	AllowedDomains []string           `json:"allowedDomains,omitempty"`
+	AuthProfile    string             `json:"authProfile,omitempty"`
+	NetworkMocks   []spec.NetworkMock `json:"networkMocks,omitempty"`
+	Headed         bool               `json:"headed,omitempty"`
+	DefaultTimeout time.Duration      `json:"defaultTimeout,omitempty"`
+	ProbeTimeout   time.Duration      `json:"probeTimeout,omitempty"`
+}
+
+// NetworkRequest represents a captured browser network request returned by agent-browser.
+type NetworkRequest struct {
+	RequestID    string `json:"requestId,omitempty"`
+	Method       string `json:"method,omitempty"`
+	URL          string `json:"url,omitempty"`
+	Status       *int   `json:"status,omitempty"`
+	ResourceType string `json:"resourceType,omitempty"`
+}
+
+// ConsoleMessage represents a browser console entry returned by agent-browser.
+type ConsoleMessage struct {
+	Type  string `json:"type,omitempty"`
+	Level string `json:"level,omitempty"`
+	Text  string `json:"text,omitempty"`
+}
+
+// PageError represents an uncaught page error returned by agent-browser.
+type PageError struct {
+	Message string `json:"message,omitempty"`
+	Stack   string `json:"stack,omitempty"`
 }
 
 // Driver abstracts web (agent-browser) and desktop (agent-desktop) execution adapters.
@@ -50,4 +97,22 @@ type Driver interface {
 	ExecuteStep(ctx context.Context, step spec.Step) (ActionResult, error)
 	Snapshot(ctx context.Context) (string, error)
 	CloseSession(ctx context.Context, sessionID string) error
+}
+
+// ConfigurableSessionDriver is optionally implemented by drivers that accept pre-session configuration.
+type ConfigurableSessionDriver interface {
+	Driver
+	ConfigureSession(cfg SessionConfig)
+}
+
+// WebProbe exposes deterministic browser state queries used by the Hard verifier (TSD-MOD-06).
+type WebProbe interface {
+	CurrentURL(ctx context.Context) (string, error)
+	WaitForURL(ctx context.Context, pattern string, timeout time.Duration) (string, bool, error)
+	ElementText(ctx context.Context, target spec.Target) (string, error)
+	ElementVisible(ctx context.Context, target spec.Target) (bool, error)
+	NetworkRequests(ctx context.Context, urlFilter, method string) ([]NetworkRequest, error)
+	ConsoleMessages(ctx context.Context) ([]ConsoleMessage, error)
+	PageErrors(ctx context.Context) ([]PageError, error)
+	AbortedMockPatterns() []string
 }

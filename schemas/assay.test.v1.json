@@ -165,6 +165,7 @@
             "value": { "type": "string" },
             "secretRef": { "type": "string" },
             "isSecret": { "type": "boolean" },
+            "profile": { "type": "string" },
             "app": { "type": "string" },
             "waitTreeMs": { "type": "integer", "minimum": 0 }
           }

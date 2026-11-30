@@ -108,3 +108,25 @@ func TestValidateRejectsInvalidSpecs(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateAuthLoginProfile(t *testing.T) {
+	s := &TestSpec{
+		SchemaVer: SchemaVersionV1,
+		ID:        "t_auth_profile",
+		Title:     "Auth login step accepts profile",
+		Driver:    "web",
+		Steps: []Step{
+			{
+				ID:           "step_1",
+				Order:        1,
+				Intent:       "Authenticate with saved profile",
+				DriverTarget: "web",
+				Action:       "auth_login",
+				Input:        &StepInput{Profile: "customer-standard"},
+			},
+		},
+	}
+	if errs := Validate(s); len(errs) > 0 {
+		t.Fatalf("expected auth_login step with profile to validate cleanly, got %v", errs)
+	}
+}

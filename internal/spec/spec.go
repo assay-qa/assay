@@ -84,12 +84,13 @@ type Locator struct {
 	Exact *bool  `json:"exact,omitempty"`
 }
 
-// StepInput holds URL, text/secret value references, or desktop launch options.
+// StepInput holds URL, text/secret value references, auth profile, or desktop launch options.
 type StepInput struct {
 	URL        string `json:"url,omitempty"`
 	Value      string `json:"value,omitempty"`
 	SecretRef  string `json:"secretRef,omitempty"`
 	IsSecret   bool   `json:"isSecret,omitempty"`
+	Profile    string `json:"profile,omitempty"`
 	App        string `json:"app,omitempty"`
 	WaitTreeMS int    `json:"waitTreeMs,omitempty"`
 }

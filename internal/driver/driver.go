@@ -90,6 +90,14 @@ type PageError struct {
 	Stack   string `json:"stack,omitempty"`
 }
 
+// Box captures element bounding coordinates in CSS pixels.
+type Box struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	Width  float64 `json:"width"`
+	Height float64 `json:"height"`
+}
+
 // Driver abstracts web (agent-browser) and desktop (agent-desktop) execution adapters.
 type Driver interface {
 	Target() Target

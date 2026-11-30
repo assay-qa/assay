@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/spec"
 	"github.com/assay-qa/assay/internal/verifier"
 )
@@ -289,4 +290,40 @@ func TestRunnerSafeRetryAndAbortRules(t *testing.T) {
 			t.Fatalf("expected Hard fail to short-circuit Soft, got %+v softCalls=%d", res, ver.softCalled.Load())
 		}
 	})
+}
+
+type stubRecorder struct {
+	started   bool
+	before    int
+	after     int
+	finalized bool
+}
+
+func (s *stubRecorder) StartRun(context.Context, string, string) error { s.started = true; return nil }
+func (s *stubRecorder) BeforeStep(context.Context, spec.Step)        { s.before++ }
+func (s *stubRecorder) AfterStep(context.Context, spec.Step, bool)   { s.after++ }
+func (s *stubRecorder) Finalize(context.Context, bool) (*evidence.Manifest, string, error) {
+	s.finalized = true
+	return &evidence.Manifest{SchemaVersion: evidence.SchemaVersionV1}, "/tmp/evidence.manifest.json", nil
+}
+
+func TestRunnerRecordsEvidenceLifecycle(t *testing.T) {
+	drv := &mockDriver{
+		execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+			return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+		},
+	}
+	rec := &stubRecorder{}
+	r := NewDeterministicRunner(drv, &mockVerifier{}, Options{
+		RetryBackoff:     time.Millisecond,
+		EvidenceRecorder: rec,
+	})
+	s := baseSpec([]spec.Step{{ID: "s1", Order: 1, Intent: "Open", DriverTarget: "web", Action: "open"}})
+	res, err := r.Execute(context.Background(), s)
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Passed || !rec.started || rec.before != 1 || rec.after != 1 || !rec.finalized || res.EvidenceManifestPath != "/tmp/evidence.manifest.json" {
+		t.Fatalf("unexpected evidence lifecycle: res=%+v rec=%+v", res, rec)
+	}
 }

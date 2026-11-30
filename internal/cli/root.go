@@ -58,6 +58,8 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runValidate(rest, stdout, stderr)
 	case "run":
 		return runSpecs(rest, stdout, stderr, deps)
+	case "gc":
+		return runGC(rest, stdout, stderr)
 	case "init", "studio", "triage", "heal", "coverage", "eval":
 		fmt.Fprintf(stderr, "assay %s: not yet implemented in Phase 0 skeleton (planned for Phase 1)\n", cmd)
 		return ExitConfigOrInfra
@@ -97,6 +99,7 @@ Usage:
 
 Available Commands:
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
+  gc          Prune old local Evidence Bundles while keeping newest runs
   run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)
   validate    Validate one or more *.assay.json specs against assay.test.v1
   version     Print Assay CLI version metadata

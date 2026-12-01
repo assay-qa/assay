@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
@@ -19,6 +21,9 @@ import (
 	"github.com/assay-qa/assay/internal/triage"
 	"github.com/assay-qa/assay/internal/verifier"
 )
+
+// SafeParallelCap is the recommended concurrency ceiling for 4-vCPU / 8 GB CI runners (UNV-02).
+const SafeParallelCap = 4
 
 // RunConfig carries per-spec runtime options passed to RunnerFactory.
 type RunConfig struct {
@@ -34,18 +39,21 @@ type RunConfig struct {
 
 // RunReport aggregates deterministic execution results across one or more specs.
 type RunReport struct {
-	AllPassed        bool                            `json:"allPassed"`
-	TotalSpecs       int                             `json:"totalSpecs"`
-	PassedSpecs      int                             `json:"passedSpecs"`
-	FailedSpecs      int                             `json:"failedSpecs"`
-	AbortedSpecs     int                             `json:"abortedSpecs"`
-	TotalLLMCalls    int                             `json:"totalLlmCalls"`
-	TotalCostUSD     float64                         `json:"totalCostUsd"`
-	DurationMS       int64                           `json:"durationMs"`
-	Results          []runner.RunResult              `json:"results"`
-	TriageResults    map[string]triage.TriageOutcome `json:"triageResults,omitempty"`
-	HealDrafts       map[string]heal.HealDraft       `json:"healDrafts,omitempty"`
-	ValidationErrors []ValidateFileResult            `json:"validationErrors,omitempty"`
+	AllPassed              bool                            `json:"allPassed"`
+	TotalSpecs             int                             `json:"totalSpecs"`
+	PassedSpecs            int                             `json:"passedSpecs"`
+	FailedSpecs            int                             `json:"failedSpecs"`
+	AbortedSpecs           int                             `json:"abortedSpecs"`
+	QuarantinedFailedSpecs int                             `json:"quarantinedFailedSpecs,omitempty"`
+	QuarantinedTests       []string                        `json:"quarantinedTests,omitempty"`
+	TotalLLMCalls          int                             `json:"totalLlmCalls"`
+	TotalCostUSD           float64                         `json:"totalCostUsd"`
+	DurationMS             int64                           `json:"durationMs"`
+	Warnings               []string                        `json:"warnings,omitempty"`
+	Results                []runner.RunResult              `json:"results"`
+	TriageResults          map[string]triage.TriageOutcome `json:"triageResults,omitempty"`
+	HealDrafts             map[string]heal.HealDraft       `json:"healDrafts,omitempty"`
+	ValidationErrors       []ValidateFileResult            `json:"validationErrors,omitempty"`
 }
 
 func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -57,6 +65,11 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	session := fs.String("session", "", "Session ID prefix for browser isolation")
 	skipSoft := fs.Bool("skip-soft", false, "Skip soft assertions during deterministic replay")
 	evidenceDir := fs.String("evidence-dir", "", "Directory to write scrubbed Evidence Bundles (default disabled when empty)")
+	parallel := fs.Int("parallel", 1, "Maximum concurrent spec executions in isolated browser sessions (UNV-02 safe CI cap: 4)")
+	junitPath := fs.String("junit", "", "Write JUnit XML report to path")
+	sarifPath := fs.String("sarif", "", "Write SARIF v2.1.0 JSON report to path")
+	flakeStorePath := fs.String("flake-store", "", "Rolling FlakeRecord JSON store path (defaults to .assay/flakes.json when --allow-quarantined-pass is set)")
+	allowQuarantinedPass := fs.Bool("allow-quarantined-pass", false, "Return exit code 3 when only quarantined tests fail")
 	triageOnFail := fs.Bool("triage", false, "Run ROLE-05 failure triage (with deterministic fallback) on failed specs")
 	healDraft := fs.Bool("heal-draft", false, "Generate approval-gated ROLE-06 self-heal draft (never auto-applies) on UI_DRIFT failures")
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
@@ -65,10 +78,14 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	if err := fs.Parse(args); err != nil {
 		return ExitConfigOrInfra
 	}
+	if *parallel < 1 {
+		fmt.Fprintf(stderr, "run: --parallel must be >= 1 (got %d)\n", *parallel)
+		return ExitConfigOrInfra
+	}
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -148,6 +165,11 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		TotalSpecs: len(loaded),
 		Results:    make([]runner.RunResult, 0, len(loaded)),
 	}
+	if *parallel > SafeParallelCap {
+		w := fmt.Sprintf("warning: --parallel %d exceeds UNV-02 safe CI runner concurrency cap (%d); memory or contact-sheet contention may occur", *parallel, SafeParallelCap)
+		report.Warnings = append(report.Warnings, w)
+		fmt.Fprintln(stderr, w)
+	}
 
 	factory := deps.RunnerFactory
 	if factory == nil {
@@ -159,42 +181,93 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		stepTimeout = 25 * time.Second
 	}
 
-	for idx, item := range loaded {
-		sid := buildSessionID(*session, idx, len(loaded))
+	runStamp := started.UnixNano()
+	trimmedBaseURL := strings.TrimSpace(*baseURL)
+	trimmedEvidenceDir := strings.TrimSpace(*evidenceDir)
+
+	execResults := make([]runner.RunResult, len(loaded))
+	executeOne := func(idx int) {
+		item := loaded[idx]
+		sid := buildSessionIDWithStamp(*session, runStamp, idx, len(loaded))
 		cfg := RunConfig{
-			BaseURL:       strings.TrimSpace(*baseURL),
+			BaseURL:       trimmedBaseURL,
 			Headed:        *headed,
 			Timeout:       stepTimeout,
 			SessionID:     sid,
 			SpecFile:      item.path,
 			SkipSoft:      *skipSoft,
-			EvidenceDir:   strings.TrimSpace(*evidenceDir),
+			EvidenceDir:   trimmedEvidenceDir,
 			BrowserBinary: browserBin,
 		}
 		r, rErr := factory(cfg)
 		if rErr != nil {
-			report.AllPassed = false
-			report.AbortedSpecs++
-			report.Results = append(report.Results, runner.RunResult{
+			execResults[idx] = runner.RunResult{
 				TestID:     item.spec.ID,
 				SpecFile:   item.path,
 				SessionID:  sid,
 				FinalState: runner.StateAborted,
 				ErrorCode:  "ASY-DRV-INFRA",
 				Error:      rErr.Error(),
-			})
-			continue
+			}
+			return
 		}
 
 		res, execErr := r.Execute(context.Background(), item.spec)
 		if res.SpecFile == "" {
 			res.SpecFile = item.path
 		}
+		if res.SessionID == "" {
+			res.SessionID = sid
+		}
+		if res.TestID == "" {
+			res.TestID = item.spec.ID
+		}
 		if execErr != nil && res.FinalState == "" {
 			res.FinalState = runner.StateAborted
 			res.Error = execErr.Error()
 		}
+		execResults[idx] = res
+	}
 
+	workers := *parallel
+	if workers > len(loaded) {
+		workers = len(loaded)
+	}
+	if workers <= 1 {
+		for idx := range loaded {
+			executeOne(idx)
+		}
+	} else {
+		jobs := make(chan int, len(loaded))
+		for idx := range loaded {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					executeOne(idx)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	resolvedFlakePath := strings.TrimSpace(*flakeStorePath)
+	if resolvedFlakePath == "" && *allowQuarantinedPass {
+		resolvedFlakePath = filepath.Join(".assay", "flakes.json")
+	}
+	var flakeStore *triage.FileFlakeStore
+	if resolvedFlakePath != "" {
+		flakeStore = triage.NewFileFlakeStore(resolvedFlakePath, triage.DefaultFlakeWindow)
+	}
+	quarantinedSet := make(map[string]bool)
+
+	for _, res := range execResults {
 		report.Results = append(report.Results, res)
 		report.TotalLLMCalls += res.LLMCalls
 		report.TotalCostUSD += res.LLMCostUSD
@@ -203,12 +276,36 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			_ = saveRunBundleMeta(filepath.Dir(res.EvidenceManifestPath), RunBundleMeta{
 				RunID:         res.RunID,
 				TestID:        res.TestID,
-				SpecFile:      item.path,
-				BaseURL:       strings.TrimSpace(*baseURL),
+				SpecFile:      res.SpecFile,
+				BaseURL:       trimmedBaseURL,
 				ErrorCode:     res.ErrorCode,
 				Error:         res.Error,
 				FailingStepID: findFailingStepID(res),
 			})
+		}
+
+		isQuarantined := false
+		if flakeStore != nil {
+			wasQuarantined, _ := flakeStore.IsQuarantined(res.TestID)
+			isQuarantined = wasQuarantined
+			if res.FinalState != runner.StateAborted {
+				retries := sumStepRetries(res.Steps)
+				rec, recErr := flakeStore.RecordRun(triage.RunObservation{
+					RunID:       res.RunID,
+					TestID:      res.TestID,
+					Passed:      res.Passed,
+					FlakyPass:   res.Passed && retries > 0,
+					RetriesUsed: retries,
+					ErrorCode:   res.ErrorCode,
+					DurationMS:  res.DurationMS,
+				})
+				if recErr == nil && rec.Quarantined {
+					isQuarantined = true
+				}
+			}
+			if isQuarantined {
+				quarantinedSet[res.TestID] = true
+			}
 		}
 
 		if res.Passed {
@@ -219,8 +316,20 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				report.AbortedSpecs++
 			} else {
 				report.FailedSpecs++
+				if isQuarantined {
+					report.QuarantinedFailedSpecs++
+				}
 			}
 		}
+	}
+
+	if len(quarantinedSet) > 0 {
+		qTests := make([]string, 0, len(quarantinedSet))
+		for id := range quarantinedSet {
+			qTests = append(qTests, id)
+		}
+		sort.Strings(qTests)
+		report.QuarantinedTests = qTests
 	}
 
 	var (
@@ -363,6 +472,19 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		}
 	}
 
+	if strings.TrimSpace(*junitPath) != "" {
+		if jErr := WriteJUnitReport(strings.TrimSpace(*junitPath), report, specByPath); jErr != nil {
+			fmt.Fprintf(stderr, "run: write junit report: %v\n", jErr)
+			return ExitConfigOrInfra
+		}
+	}
+	if strings.TrimSpace(*sarifPath) != "" {
+		if sErr := WriteSARIFReport(strings.TrimSpace(*sarifPath), report, specByPath); sErr != nil {
+			fmt.Fprintf(stderr, "run: write sarif report: %v\n", sErr)
+			return ExitConfigOrInfra
+		}
+	}
+
 	if *jsonOut {
 		if code := writeJSON(stdout, report); code != ExitOK {
 			return code
@@ -402,6 +524,9 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		return ExitConfigOrInfra
 	}
 	if !report.AllPassed {
+		if *allowQuarantinedPass && report.FailedSpecs > 0 && report.FailedSpecs == report.QuarantinedFailedSpecs {
+			return ExitQuarantinedOnly
+		}
 		return ExitTestFail
 	}
 	return ExitOK
@@ -430,6 +555,28 @@ func expandSpecPaths(patterns []string) ([]string, error) {
 	seen := make(map[string]bool)
 	var out []string
 	for _, pat := range patterns {
+		if strings.Contains(pat, "**") {
+			matches, err := expandDoubleStarGlob(pat)
+			if err != nil {
+				return nil, fmt.Errorf("invalid glob %q: %w", pat, err)
+			}
+			if len(matches) == 0 {
+				if !seen[pat] {
+					seen[pat] = true
+					out = append(out, pat)
+				}
+				continue
+			}
+			sort.Strings(matches)
+			for _, m := range matches {
+				if !seen[m] {
+					seen[m] = true
+					out = append(out, m)
+				}
+			}
+			continue
+		}
+
 		matches, err := filepath.Glob(pat)
 		if err != nil {
 			return nil, fmt.Errorf("invalid glob %q: %w", pat, err)
@@ -452,12 +599,86 @@ func expandSpecPaths(patterns []string) ([]string, error) {
 	return out, nil
 }
 
+func expandDoubleStarGlob(pattern string) ([]string, error) {
+	slashPat := strings.TrimPrefix(filepath.ToSlash(pattern), "./")
+	patParts := strings.Split(slashPat, "/")
+
+	rootParts := make([]string, 0, len(patParts))
+	for _, p := range patParts {
+		if strings.ContainsAny(p, "*?[") {
+			break
+		}
+		rootParts = append(rootParts, p)
+	}
+	walkRoot := "."
+	if len(rootParts) > 0 {
+		walkRoot = filepath.FromSlash(strings.Join(rootParts, "/"))
+		if walkRoot == "" {
+			walkRoot = "/"
+		}
+	}
+
+	var matches []string
+	err := filepath.WalkDir(walkRoot, func(path string, d iofs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		cleanPath := strings.TrimPrefix(filepath.ToSlash(path), "./")
+		candidateParts := strings.Split(cleanPath, "/")
+		if matchGlobSegments(patParts, candidateParts) {
+			matches = append(matches, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil
+	}
+	return matches, nil
+}
+
+func matchGlobSegments(pat, path []string) bool {
+	if len(pat) == 0 {
+		return len(path) == 0
+	}
+	if pat[0] == "**" {
+		for i := 0; i <= len(path); i++ {
+			if matchGlobSegments(pat[1:], path[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(path) == 0 {
+		return false
+	}
+	ok, err := filepath.Match(pat[0], path[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchGlobSegments(pat[1:], path[1:])
+}
+
+func sumStepRetries(steps []runner.StepResult) int {
+	total := 0
+	for _, st := range steps {
+		total += st.RetriesUsed
+	}
+	return total
+}
+
 func buildSessionID(prefix string, idx, total int) string {
+	return buildSessionIDWithStamp(prefix, time.Now().UnixNano(), idx, total)
+}
+
+func buildSessionIDWithStamp(prefix string, stamp int64, idx, total int) string {
 	if prefix != "" {
 		if total == 1 {
 			return prefix
 		}
 		return fmt.Sprintf("%s_%d", prefix, idx+1)
 	}
-	return fmt.Sprintf("assay_%d_%d", time.Now().UnixNano(), idx+1)
+	return fmt.Sprintf("assay_%d_%d", stamp, idx+1)
 }

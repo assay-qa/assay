@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
+	"github.com/assay-qa/assay/internal/triage"
 	"github.com/assay-qa/assay/internal/verifier"
 )
 
@@ -38,8 +40,9 @@ type RunReport struct {
 	TotalLLMCalls    int                  `json:"totalLlmCalls"`
 	TotalCostUSD     float64              `json:"totalCostUsd"`
 	DurationMS       int64                `json:"durationMs"`
-	Results          []runner.RunResult   `json:"results"`
-	ValidationErrors []ValidateFileResult `json:"validationErrors,omitempty"`
+	Results          []runner.RunResult             `json:"results"`
+	TriageResults    map[string]triage.TriageOutcome `json:"triageResults,omitempty"`
+	ValidationErrors []ValidateFileResult           `json:"validationErrors,omitempty"`
 }
 
 func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -51,6 +54,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	session := fs.String("session", "", "Session ID prefix for browser isolation")
 	skipSoft := fs.Bool("skip-soft", false, "Skip soft assertions during deterministic replay")
 	evidenceDir := fs.String("evidence-dir", "", "Directory to write scrubbed Evidence Bundles (default disabled when empty)")
+	triageOnFail := fs.Bool("triage", false, "Run ROLE-05 failure triage (with deterministic fallback) on failed specs")
+	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -59,7 +64,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--triage] [--config <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -202,7 +207,63 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		}
 	}
 
+	var triager *triage.Triager
+	if *triageOnFail {
+		router := deps.TriageRouter
+		if router == nil && strings.TrimSpace(*configPath) != "" {
+			cfg, cfgErr := model.LoadConfig(strings.TrimSpace(*configPath))
+			if cfgErr != nil {
+				fmt.Fprintf(stderr, "run: load model config: %v\n", cfgErr)
+				return ExitConfigOrInfra
+			}
+			built, bErr := model.BuildRouterFromConfig(cfg)
+			if bErr != nil {
+				fmt.Fprintf(stderr, "run: build model router: %v\n", bErr)
+				return ExitConfigOrInfra
+			}
+			router = built
+		}
+		triager = triage.NewTriager(router)
+	}
+
 	report.DurationMS = time.Since(started).Milliseconds()
+
+	if triager != nil {
+		for _, res := range report.Results {
+			if res.Passed || res.FinalState != runner.StateFailRecord {
+				continue
+			}
+			tReq := triage.TriageRequest{
+				RunID:        res.RunID,
+				TestID:       res.TestID,
+				ErrorCode:    res.ErrorCode,
+				ErrorMessage: res.Error,
+				Origin:       strings.TrimSpace(*baseURL),
+			}
+			if res.EvidenceManifestPath != "" {
+				tReq.BundleDir = filepath.Dir(res.EvidenceManifestPath)
+			} else {
+				tReq.Context = &triage.BundleContext{
+					RunID:        res.RunID,
+					TestID:       res.TestID,
+					ErrorCode:    res.ErrorCode,
+					ErrorMessage: res.Error,
+				}
+			}
+			outcome, tErr := triager.Triage(context.Background(), tReq)
+			if tErr != nil {
+				continue
+			}
+			if report.TriageResults == nil {
+				report.TriageResults = make(map[string]triage.TriageOutcome)
+			}
+			report.TriageResults[res.TestID] = outcome
+			report.TotalCostUSD += outcome.CostUSD
+			if outcome.TokensIn > 0 || outcome.TokensOut > 0 {
+				report.TotalLLMCalls++
+			}
+		}
+	}
 
 	if *jsonOut {
 		if code := writeJSON(stdout, report); code != ExitOK {
@@ -223,6 +284,10 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				status, res.TestID, res.SpecFile, res.StepsPassed, res.StepsTotal, res.LLMCalls, res.LLMCostUSD, res.DurationMS)
 			if res.Error != "" {
 				fmt.Fprintf(outW, "      [%s] %s\n", res.ErrorCode, res.Error)
+			}
+			if tr, ok := report.TriageResults[res.TestID]; ok {
+				fmt.Fprintf(outW, "      triage=%s (conf=%.2f, %s): %s\n",
+					tr.Report.Category, tr.Report.Confidence, tr.Source, tr.Report.Summary)
 			}
 		}
 	}

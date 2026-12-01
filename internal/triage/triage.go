@@ -12,6 +12,37 @@ const (
 	CategoryModelError Category = "MODEL_ERROR"
 )
 
+// FlakeStatus classifies rolling stability over trailing runs (TSD-MOD-08 §7).
+type FlakeStatus string
+
+const (
+	StatusHealthy     FlakeStatus = "HEALTHY"
+	StatusWatch       FlakeStatus = "WATCH"
+	StatusUnstable    FlakeStatus = "UNSTABLE"
+	StatusQuarantined FlakeStatus = "QUARANTINED"
+
+	// DefaultFlakeWindow is the trailing run window W=20 used for FlakeScore calculation.
+	DefaultFlakeWindow = 20
+	// QuarantineFlakeThreshold marks tests with FlakeScore >= 40% eligible for quarantine.
+	QuarantineFlakeThreshold = 40.0
+	// ConsecutiveFlakyPassLimit marks tests with >= 3 consecutive flaky passes eligible for quarantine.
+	ConsecutiveFlakyPassLimit = 3
+)
+
+// ClassifyFlakeStatus maps FlakeScore and consecutive flaky passes to TSD-MOD-08 governance bands.
+func ClassifyFlakeStatus(score float64, consecutiveFlakyPasses int) FlakeStatus {
+	if score >= QuarantineFlakeThreshold || consecutiveFlakyPasses >= ConsecutiveFlakyPassLimit {
+		return StatusQuarantined
+	}
+	if score >= 25.0 {
+		return StatusUnstable
+	}
+	if score >= 10.0 {
+		return StatusWatch
+	}
+	return StatusHealthy
+}
+
 // Report mirrors ROLE-05 triage JSON output with mandatory evidence citations.
 type Report struct {
 	Category              Category `json:"category"`

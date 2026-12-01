@@ -7,9 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/spec"
 	"github.com/assay-qa/assay/internal/testfixture"
 )
 
@@ -273,6 +276,100 @@ func TestRunIntegrationEndToEnd(t *testing.T) {
 		}
 		if rep.AllPassed || rep.FailedSpecs != 1 || rep.TotalLLMCalls != 0 {
 			t.Fatalf("expected FailedSpecs=1, AllPassed=false, TotalLLMCalls=0; got %+v", rep)
+		}
+	})
+
+	t.Run("drift_self_heal_dry_run_and_apply", func(t *testing.T) {
+		srv := testfixture.NewServer(testfixture.Options{DriftMode: true})
+		defer srv.Close()
+
+		specPath := writeTempSpec(t, "drift-heal.assay.json", `{
+  "schemaVersion": "assay.test.v1",
+  "id": "tst_e2e_drift_heal_04",
+  "title": "UI drift detection and approval-gated self-heal with live Dry-Run replay",
+  "driver": "web",
+  "environment": {
+    "baseUrlVar": "BASE_URL",
+    "allowedDomains": ["127.0.0.1"]
+  },
+  "steps": [
+    {
+      "id": "step_1",
+      "order": 1,
+      "intent": "Open cart",
+      "driverTarget": "web",
+      "action": "open",
+      "input": { "url": "{{BASE_URL}}/cart" }
+    },
+    {
+      "id": "step_2",
+      "order": 2,
+      "intent": "Fill SAVE20",
+      "driverTarget": "web",
+      "action": "fill",
+      "target": { "primary": { "by": "testid", "value": "promo-code-input" } },
+      "input": { "value": "SAVE20" }
+    },
+    {
+      "id": "step_3",
+      "order": 3,
+      "intent": "Click Apply button to discount cart total",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Apply", "exact": true }
+      },
+      "assertions": [
+        { "id": "a3_total", "mode": "hard", "kind": "text_equals", "target": { "primary": { "by": "testid", "value": "cart-total" } }, "expected": "$19.20" }
+      ]
+    }
+  ],
+  "budget": { "maxStepRetries": 0, "timeoutMs": 10000 }
+}`)
+
+		evDir := filepath.Join(t.TempDir(), "evidence")
+		sid := fmt.Sprintf("assay_e2e_drift_%d", time.Now().UnixNano())
+		var out, errBuf bytes.Buffer
+		code := Execute([]string{"run", "--json", "--session", sid, "--evidence-dir", evDir, "--heal-draft", "--base-url", srv.URL, specPath}, &out, &errBuf)
+		if code != ExitTestFail {
+			t.Fatalf("expected exit %d on drifted button, got %d\nstdout=%s\nstderr=%s", ExitTestFail, code, out.String(), errBuf.String())
+		}
+
+		var runRep RunReport
+		if err := json.Unmarshal(out.Bytes(), &runRep); err != nil {
+			t.Fatalf("decode RunReport: %v\nraw=%s", err, out.String())
+		}
+		if len(runRep.Results) != 1 || len(runRep.HealDrafts) != 1 {
+			t.Fatalf("expected 1 result and 1 heal draft, got results=%d drafts=%d", len(runRep.Results), len(runRep.HealDrafts))
+		}
+		draft := runRep.HealDrafts["tst_e2e_drift_heal_04"]
+		if draft.Status != heal.StatusDraft || !strings.Contains(draft.UnifiedDiff, "Apply Discount Code") {
+			t.Fatalf("unexpected heal draft: %+v", draft)
+		}
+
+		// Now approve & apply via live $0-LLM agent-browser Dry-Run replay.
+		out.Reset()
+		errBuf.Reset()
+		runID := runRep.Results[0].RunID
+		healCode := Execute([]string{"heal", "--evidence-dir", evDir, "--apply-approved", "--approver", "analyst", "--json", runID}, &out, &errBuf)
+		if healCode != ExitOK {
+			t.Fatalf("expected exit 0 from assay heal --apply-approved, got %d\nstdout=%s\nstderr=%s", healCode, out.String(), errBuf.String())
+		}
+
+		var healRep HealCLIReport
+		if err := json.Unmarshal(out.Bytes(), &healRep); err != nil {
+			t.Fatalf("decode HealCLIReport: %v\nraw=%s", err, out.String())
+		}
+		if len(healRep.Results) != 1 || !healRep.Results[0].Applied || !healRep.Results[0].Draft.DryRun.Passed || healRep.Results[0].Draft.DryRun.LLMCalls != 0 {
+			t.Fatalf("unexpected HealCLIReport: %+v", healRep)
+		}
+
+		healedSpec, err := spec.LoadFile(specPath)
+		if err != nil {
+			t.Fatalf("LoadFile healed spec: %v", err)
+		}
+		if healedSpec.Steps[2].Target.Primary.Name != "Apply Discount Code" {
+			t.Fatalf("expected healed primary name 'Apply Discount Code', got %q", healedSpec.Steps[2].Target.Primary.Name)
 		}
 	})
 }

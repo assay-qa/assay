@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/heal"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
@@ -32,17 +34,18 @@ type RunConfig struct {
 
 // RunReport aggregates deterministic execution results across one or more specs.
 type RunReport struct {
-	AllPassed        bool                 `json:"allPassed"`
-	TotalSpecs       int                  `json:"totalSpecs"`
-	PassedSpecs      int                  `json:"passedSpecs"`
-	FailedSpecs      int                  `json:"failedSpecs"`
-	AbortedSpecs     int                  `json:"abortedSpecs"`
-	TotalLLMCalls    int                  `json:"totalLlmCalls"`
-	TotalCostUSD     float64              `json:"totalCostUsd"`
-	DurationMS       int64                `json:"durationMs"`
-	Results          []runner.RunResult             `json:"results"`
+	AllPassed        bool                            `json:"allPassed"`
+	TotalSpecs       int                             `json:"totalSpecs"`
+	PassedSpecs      int                             `json:"passedSpecs"`
+	FailedSpecs      int                             `json:"failedSpecs"`
+	AbortedSpecs     int                             `json:"abortedSpecs"`
+	TotalLLMCalls    int                             `json:"totalLlmCalls"`
+	TotalCostUSD     float64                         `json:"totalCostUsd"`
+	DurationMS       int64                           `json:"durationMs"`
+	Results          []runner.RunResult              `json:"results"`
 	TriageResults    map[string]triage.TriageOutcome `json:"triageResults,omitempty"`
-	ValidationErrors []ValidateFileResult           `json:"validationErrors,omitempty"`
+	HealDrafts       map[string]heal.HealDraft       `json:"healDrafts,omitempty"`
+	ValidationErrors []ValidateFileResult            `json:"validationErrors,omitempty"`
 }
 
 func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -55,6 +58,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	skipSoft := fs.Bool("skip-soft", false, "Skip soft assertions during deterministic replay")
 	evidenceDir := fs.String("evidence-dir", "", "Directory to write scrubbed Evidence Bundles (default disabled when empty)")
 	triageOnFail := fs.Bool("triage", false, "Run ROLE-05 failure triage (with deterministic fallback) on failed specs")
+	healDraft := fs.Bool("heal-draft", false, "Generate approval-gated ROLE-06 self-heal draft (never auto-applies) on UI_DRIFT failures")
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
@@ -64,7 +68,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--triage] [--config <path>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -195,6 +199,18 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		report.TotalLLMCalls += res.LLMCalls
 		report.TotalCostUSD += res.LLMCostUSD
 
+		if res.EvidenceManifestPath != "" {
+			_ = saveRunBundleMeta(filepath.Dir(res.EvidenceManifestPath), RunBundleMeta{
+				RunID:         res.RunID,
+				TestID:        res.TestID,
+				SpecFile:      item.path,
+				BaseURL:       strings.TrimSpace(*baseURL),
+				ErrorCode:     res.ErrorCode,
+				Error:         res.Error,
+				FailingStepID: findFailingStepID(res),
+			})
+		}
+
 		if res.Passed {
 			report.PassedSpecs++
 		} else {
@@ -207,32 +223,47 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		}
 	}
 
-	var triager *triage.Triager
-	if *triageOnFail {
-		router := deps.TriageRouter
-		if router == nil && strings.TrimSpace(*configPath) != "" {
-			cfg, cfgErr := model.LoadConfig(strings.TrimSpace(*configPath))
-			if cfgErr != nil {
-				fmt.Fprintf(stderr, "run: load model config: %v\n", cfgErr)
-				return ExitConfigOrInfra
-			}
-			built, bErr := model.BuildRouterFromConfig(cfg)
+	var (
+		triager      *triage.Triager
+		healer       *heal.Healer
+		sharedRouter *model.RoleRouter
+	)
+	if *triageOnFail || *healDraft {
+		if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil) {
+			built, bErr := buildRouterFromConfigPath(*configPath)
 			if bErr != nil {
-				fmt.Fprintf(stderr, "run: build model router: %v\n", bErr)
+				fmt.Fprintf(stderr, "run: %v\n", bErr)
 				return ExitConfigOrInfra
 			}
-			router = built
+			sharedRouter = built
 		}
-		triager = triage.NewTriager(router)
+		triageRouter := deps.TriageRouter
+		if triageRouter == nil {
+			triageRouter = sharedRouter
+		}
+		triager = triage.NewTriager(triageRouter)
+		if *healDraft {
+			healRouter := deps.HealRouter
+			if healRouter == nil {
+				healRouter = sharedRouter
+			}
+			healer = heal.NewHealer(healRouter)
+		}
 	}
 
 	report.DurationMS = time.Since(started).Milliseconds()
+
+	specByPath := make(map[string]*spec.TestSpec, len(loaded))
+	for _, item := range loaded {
+		specByPath[item.path] = item.spec
+	}
 
 	if triager != nil {
 		for _, res := range report.Results {
 			if res.Passed || res.FinalState != runner.StateFailRecord {
 				continue
 			}
+			bundleDir := ""
 			tReq := triage.TriageRequest{
 				RunID:        res.RunID,
 				TestID:       res.TestID,
@@ -241,7 +272,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				Origin:       strings.TrimSpace(*baseURL),
 			}
 			if res.EvidenceManifestPath != "" {
-				tReq.BundleDir = filepath.Dir(res.EvidenceManifestPath)
+				bundleDir = filepath.Dir(res.EvidenceManifestPath)
+				tReq.BundleDir = bundleDir
 			} else {
 				tReq.Context = &triage.BundleContext{
 					RunID:        res.RunID,
@@ -261,6 +293,72 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			report.TotalCostUSD += outcome.CostUSD
 			if outcome.TokensIn > 0 || outcome.TokensOut > 0 {
 				report.TotalLLMCalls++
+			}
+
+			if healer != nil {
+				sp := specByPath[res.SpecFile]
+				if sp == nil && res.SpecFile != "" {
+					sp, _ = spec.LoadFile(res.SpecFile)
+				}
+				if sp != nil {
+					failStepID := findFailingStepID(res)
+					propReq := heal.ProposeRequest{
+						Spec:          sp,
+						SpecFile:      res.SpecFile,
+						Origin:        strings.TrimSpace(*baseURL),
+						FailingStepID: failStepID,
+						TriageReport:  outcome.Report,
+						BundleDir:     bundleDir,
+					}
+					if bundleDir == "" {
+						propReq.BundleContext = tReq.Context
+					}
+					propOut, hErr := healer.Propose(context.Background(), propReq)
+					draft := heal.HealDraft{
+						SchemaVersion: heal.SchemaVersionDraftV1,
+						RunID:         res.RunID,
+						TestID:        res.TestID,
+						SpecFile:      res.SpecFile,
+						BaseURL:       strings.TrimSpace(*baseURL),
+						FailingStepID: failStepID,
+						Triage:        &outcome.Report,
+						UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
+					}
+					if hErr != nil {
+						var blocked *heal.BlockedError
+						if errors.As(hErr, &blocked) {
+							draft.Status = heal.StatusBlocked
+							draft.BlockedReason = blocked.Error()
+						} else {
+							draft.Status = heal.StatusBlocked
+							draft.BlockedReason = hErr.Error()
+						}
+					} else {
+						draft.Status = heal.StatusDraft
+						draft.FailingStepID = propOut.Proposal.StepID
+						draft.Proposal = &propOut.Proposal
+						draft.Risk = &propOut.Risk
+						draft.UnifiedDiff = propOut.UnifiedDiff
+						draft.Source = propOut.Source
+						draft.Provider = propOut.Provider
+						draft.Model = propOut.Model
+						draft.TokensIn = propOut.TokensIn
+						draft.TokensOut = propOut.TokensOut
+						draft.CostUSD = propOut.CostUSD
+						draft.RetriesUsed = propOut.RetriesUsed
+						report.TotalCostUSD += propOut.CostUSD
+						if propOut.TokensIn > 0 || propOut.TokensOut > 0 {
+							report.TotalLLMCalls++
+						}
+					}
+					if bundleDir != "" {
+						_, _ = heal.SaveDraft(bundleDir, &draft)
+					}
+					if report.HealDrafts == nil {
+						report.HealDrafts = make(map[string]heal.HealDraft)
+					}
+					report.HealDrafts[res.TestID] = draft
+				}
 			}
 		}
 	}
@@ -288,6 +386,14 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			if tr, ok := report.TriageResults[res.TestID]; ok {
 				fmt.Fprintf(outW, "      triage=%s (conf=%.2f, %s): %s\n",
 					tr.Report.Category, tr.Report.Confidence, tr.Source, tr.Report.Summary)
+			}
+			if hd, ok := report.HealDrafts[res.TestID]; ok {
+				if hd.Status == heal.StatusBlocked {
+					fmt.Fprintf(outW, "      heal=BLOCKED: %s\n", hd.BlockedReason)
+				} else if hd.Proposal != nil && hd.Risk != nil {
+					fmt.Fprintf(outW, "      heal=%s patchType=%s approver=%s (%s)\n",
+						hd.Status, hd.Risk.EffectivePatchType, hd.Risk.RequiredRole, hd.Source)
+				}
 			}
 		}
 	}

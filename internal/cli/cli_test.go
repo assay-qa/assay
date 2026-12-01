@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/assay-qa/assay/internal/evidence"
+	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
 )
@@ -329,4 +331,314 @@ func TestTriageCommandAndRunWithTriage(t *testing.T) {
 	if len(runRep.TriageResults) != 1 {
 		t.Fatalf("expected TriageResults populated on failed run, got %+v", runRep)
 	}
+}
+
+type mockCLIProvider struct {
+	name    string
+	content string
+	calls   int
+}
+
+func (m *mockCLIProvider) Name() string { return m.name }
+
+func (m *mockCLIProvider) CompleteJSON(_ context.Context, _ model.RoleRequest) (model.ProviderResponse, error) {
+	m.calls++
+	return model.ProviderResponse{
+		Provider:  m.name,
+		Model:     "gpt-test",
+		Content:   m.content,
+		TokensIn:  100,
+		TokensOut: 50,
+	}, nil
+}
+
+func writeCLIDriftBundle(t *testing.T, evBase, runID, testID, specPath, errorCode, snapAfter string, status int) string {
+	t.Helper()
+	bundleDir := filepath.Join(evBase, runID, testID)
+	stepDir := filepath.Join(bundleDir, "steps", "step_3")
+	if err := os.MkdirAll(stepDir, 0o755); err != nil {
+		t.Fatalf("mkdir bundle: %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(stepDir, "snapshot-after.txt"), []byte(snapAfter), 0o600)
+	_ = os.WriteFile(filepath.Join(stepDir, "snapshot-diff.txt"), []byte("- - button \"Apply\"\n+ - button \"Apply Discount Code\" [ref=e4]\n"), 0o600)
+	har := `{"log":{"entries":[{"request":{"method":"POST","url":"http://127.0.0.1/api/v2/promo/preview"},"response":{"status":200}}]}}`
+	if status >= 500 {
+		har = `{"log":{"entries":[{"request":{"method":"POST","url":"http://127.0.0.1/api/v2/promo/preview"},"response":{"status":500}}]}}`
+	}
+	_ = os.WriteFile(filepath.Join(bundleDir, "network.scrubbed.har"), []byte(har), 0o600)
+	m := &evidence.Manifest{
+		SchemaVersion:   evidence.SchemaVersionV1,
+		RunID:           runID,
+		TestID:          testID,
+		ScrubbedHARPath: "network.scrubbed.har",
+		RedactionSummary: evidence.RedactionSummary{
+			RedactionVerified: true,
+		},
+		StepOffsets: []evidence.StepOffset{{StepID: "step_3", SnapshotDiffPath: "steps/step_3/snapshot-diff.txt"}},
+	}
+	if err := evidence.SaveManifest(filepath.Join(bundleDir, "evidence.manifest.json"), m); err != nil {
+		t.Fatalf("SaveManifest: %v", err)
+	}
+	_ = saveRunBundleMeta(bundleDir, RunBundleMeta{
+		RunID:         runID,
+		TestID:        testID,
+		SpecFile:      specPath,
+		BaseURL:       "http://127.0.0.1:4123",
+		ErrorCode:     errorCode,
+		Error:         "step failure",
+		FailingStepID: "step_3",
+	})
+	return bundleDir
+}
+
+func TestRunWithHealDraft(t *testing.T) {
+	origBytes, err := os.ReadFile(filepath.Join("..", "..", "examples", "web-checkout-promo.assay.json"))
+	if err != nil {
+		t.Fatalf("read example spec: %v", err)
+	}
+
+	t.Run("ui_drift_generates_draft_without_modifying_spec", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := filepath.Join(tmpDir, "promo.assay.json")
+		if err := os.WriteFile(specPath, origBytes, 0o600); err != nil {
+			t.Fatalf("write temp spec: %v", err)
+		}
+		evBase := filepath.Join(tmpDir, "evidence")
+		bundleDir := writeCLIDriftBundle(t, evBase, "run_drift", "tst_checkout_promo_01", specPath, "ASY-RUN-LOCATOR", `- button "Apply Discount Code" [ref=e4]`, 200)
+
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{
+					res: runner.RunResult{
+						RunID:                "run_drift",
+						TestID:               "tst_checkout_promo_01",
+						FinalState:           runner.StateFailRecord,
+						Passed:               false,
+						ErrorCode:            "ASY-RUN-LOCATOR",
+						Error:                "all locators exhausted",
+						EvidenceManifestPath: filepath.Join(bundleDir, "evidence.manifest.json"),
+						Steps: []runner.StepResult{
+							{StepID: "step_1", Passed: true},
+							{StepID: "step_2", Passed: true},
+							{StepID: "step_3", Passed: false, ErrorCode: "ASY-RUN-LOCATOR"},
+						},
+					},
+				}, nil
+			},
+		}
+		code := ExecuteWithDeps([]string{"run", "--heal-draft", "--json", specPath}, &out, &errBuf, deps)
+		if code != ExitTestFail {
+			t.Fatalf("expected exit %d, got %d (stderr=%s)", ExitTestFail, code, errBuf.String())
+		}
+		var rep RunReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("decode RunReport: %v", err)
+		}
+		draft, ok := rep.HealDrafts["tst_checkout_promo_01"]
+		if !ok || draft.Status != heal.StatusDraft || draft.Proposal == nil {
+			t.Fatalf("expected HealDraft in StatusDraft, got %+v", rep.HealDrafts)
+		}
+		if !strings.Contains(draft.UnifiedDiff, `+          "name": "Apply Discount Code"`) {
+			t.Fatalf("expected unified diff updating Apply -> Apply Discount Code, got:\n%s", draft.UnifiedDiff)
+		}
+		afterSpec, _ := os.ReadFile(specPath)
+		if string(afterSpec) != string(origBytes) {
+			t.Fatal("--heal-draft must NEVER modify .assay.json on disk")
+		}
+	})
+
+	t.Run("product_bug_blocks_role06_invocation", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := filepath.Join(tmpDir, "promo.assay.json")
+		_ = os.WriteFile(specPath, origBytes, 0o600)
+		evBase := filepath.Join(tmpDir, "evidence")
+		bundleDir := writeCLIDriftBundle(t, evBase, "run_bug", "tst_checkout_promo_01", specPath, "ASY-ASSERT-FAIL", `- button "Apply" [ref=e4]`, 500)
+
+		prov := &mockCLIProvider{name: "mock", content: `{}`}
+		healRouter := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{model.RoleSelfHealer: {prov}},
+		})
+
+		var out, errBuf bytes.Buffer
+		deps := Dependencies{
+			HealRouter: healRouter,
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{
+					res: runner.RunResult{
+						RunID:                "run_bug",
+						TestID:               "tst_checkout_promo_01",
+						FinalState:           runner.StateFailRecord,
+						Passed:               false,
+						ErrorCode:            "ASY-ASSERT-FAIL",
+						Error:                "HTTP 500",
+						EvidenceManifestPath: filepath.Join(bundleDir, "evidence.manifest.json"),
+					},
+				}, nil
+			},
+		}
+		code := ExecuteWithDeps([]string{"run", "--heal-draft", "--json", specPath}, &out, &errBuf, deps)
+		if code != ExitTestFail {
+			t.Fatalf("expected exit %d, got %d", ExitTestFail, code)
+		}
+		if prov.calls != 0 {
+			t.Fatalf("expected ROLE-06 provider to never be called on PRODUCT_BUG, got %d call(s)", prov.calls)
+		}
+		var rep RunReport
+		_ = json.Unmarshal(out.Bytes(), &rep)
+		draft := rep.HealDrafts["tst_checkout_promo_01"]
+		if draft.Status != heal.StatusBlocked || !strings.Contains(draft.BlockedReason, heal.ErrCodeHealBlocked) {
+			t.Fatalf("expected BLOCKED heal draft for PRODUCT_BUG, got %+v", draft)
+		}
+	})
+}
+
+func TestHealCommandModes(t *testing.T) {
+	origBytes, err := os.ReadFile(filepath.Join("..", "..", "examples", "web-checkout-promo.assay.json"))
+	if err != nil {
+		t.Fatalf("read example spec: %v", err)
+	}
+
+	t.Run("dry_run_passes_without_mutating_spec", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := filepath.Join(tmpDir, "promo.assay.json")
+		_ = os.WriteFile(specPath, origBytes, 0o600)
+		evBase := filepath.Join(tmpDir, "evidence")
+		writeCLIDriftBundle(t, evBase, "run_heal_dry", "tst_checkout_promo_01", specPath, "ASY-RUN-LOCATOR", `- button "Apply Discount Code" [ref=e4]`, 200)
+
+		var seenSkipSoft bool
+		var seenButtonName string
+		deps := Dependencies{
+			RunnerFactory: func(cfg RunConfig) (runner.Runner, error) {
+				seenSkipSoft = cfg.SkipSoft
+				return runnerFunc(func(_ context.Context, sp *spec.TestSpec) (runner.RunResult, error) {
+					seenButtonName = sp.Steps[2].Target.Primary.Name
+					return runner.RunResult{FinalState: runner.StatePassRecord, Passed: true, LLMCalls: 0, StepsPassed: 3, StepsTotal: 3}, nil
+				}), nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"heal", "--evidence-dir", evBase, "--dry-run", "--json", "run_heal_dry"}, &out, &errBuf, deps)
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 from --dry-run, got %d (stderr=%s)", code, errBuf.String())
+		}
+		if !seenSkipSoft || seenButtonName != "Apply Discount Code" {
+			t.Fatalf("unexpected dry-run invocation: skipSoft=%v buttonName=%q", seenSkipSoft, seenButtonName)
+		}
+		afterSpec, _ := os.ReadFile(specPath)
+		if string(afterSpec) != string(origBytes) {
+			t.Fatal("--dry-run must NOT mutate .assay.json")
+		}
+	})
+
+	t.Run("apply_approved_enforces_lead_gate_on_expectation_change", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := filepath.Join(tmpDir, "promo.assay.json")
+		_ = os.WriteFile(specPath, origBytes, 0o600)
+		evBase := filepath.Join(tmpDir, "evidence")
+		writeCLIDriftBundle(t, evBase, "run_lead_gate", "tst_checkout_promo_01", specPath, "ASY-RUN-LOCATOR", `- button "Apply Discount Code" [ref=e4]`, 200)
+
+		prov := &mockCLIProvider{
+			name: "openai",
+			content: `{
+				"patchType": "LOCATOR_UPDATE",
+				"requiresLeadApproval": false,
+				"stepId": "step_3",
+				"jsonPatchOps": [{"op": "replace", "path": "/steps/2/assertions/1/expected", "value": "$24.00"}],
+				"rationale": "Change expected cart total",
+				"citedRef": "@e4"
+			}`,
+		}
+		healRouter := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{model.RoleSelfHealer: {prov}},
+		})
+		deps := Dependencies{
+			HealRouter: healRouter,
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{res: runner.RunResult{FinalState: runner.StatePassRecord, Passed: true}}, nil
+			},
+		}
+
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"heal", "--evidence-dir", evBase, "--apply-approved", "--approver", "analyst", "--json", "run_lead_gate"}, &out, &errBuf, deps)
+		if code != ExitConfigOrInfra {
+			t.Fatalf("expected exit %d (%s) for analyst on expectation change, got %d (stderr=%s)", ExitConfigOrInfra, heal.ErrCodeLeadRequired, code, errBuf.String())
+		}
+		if !strings.Contains(out.String(), heal.ErrCodeLeadRequired) {
+			t.Fatalf("expected %s in JSON output, got %s", heal.ErrCodeLeadRequired, out.String())
+		}
+		afterSpec, _ := os.ReadFile(specPath)
+		if string(afterSpec) != string(origBytes) {
+			t.Fatal("spec must not change when ASY-AUTH-LEAD_REQ blocks commit")
+		}
+
+		// Re-run as Lead -> approved + applied.
+		out.Reset()
+		errBuf.Reset()
+		code = ExecuteWithDeps([]string{"heal", "--evidence-dir", evBase, "--apply-approved", "--approver", "lead", "--reason", "approved pricing update", "--json", "run_lead_gate"}, &out, &errBuf, deps)
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 for lead approval, got %d (stderr=%s out=%s)", code, errBuf.String(), out.String())
+		}
+		updated, loadErr := spec.LoadFile(specPath)
+		if loadErr != nil || updated.Steps[2].Assertions[1].Expected != "$24.00" {
+			t.Fatalf("expected updated assertion expected=$24.00, got %+v (err=%v)", updated, loadErr)
+		}
+	})
+
+	t.Run("apply_approved_dry_run_failure_does_not_write_spec", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := filepath.Join(tmpDir, "promo.assay.json")
+		_ = os.WriteFile(specPath, origBytes, 0o600)
+		evBase := filepath.Join(tmpDir, "evidence")
+		writeCLIDriftBundle(t, evBase, "run_dry_fail", "tst_checkout_promo_01", specPath, "ASY-RUN-LOCATOR", `- button "Apply Discount Code" [ref=e4]`, 200)
+
+		deps := Dependencies{
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{
+					res: runner.RunResult{FinalState: runner.StateFailRecord, Passed: false, ErrorCode: "ASY-ASSERT-FAIL", Error: "dry-run failed"},
+				}, nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"heal", "--evidence-dir", evBase, "--apply-approved", "--approver", "analyst", "--json", "run_dry_fail"}, &out, &errBuf, deps)
+		if code != ExitTestFail {
+			t.Fatalf("expected exit %d on dry-run failure, got %d", ExitTestFail, code)
+		}
+		afterSpec, _ := os.ReadFile(specPath)
+		if string(afterSpec) != string(origBytes) {
+			t.Fatal("spec must not change when dry-run fails")
+		}
+	})
+
+	t.Run("apply_approved_analyst_locator_update_writes_spec_on_green_dry_run", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := filepath.Join(tmpDir, "promo.assay.json")
+		_ = os.WriteFile(specPath, origBytes, 0o600)
+		evBase := filepath.Join(tmpDir, "evidence")
+		writeCLIDriftBundle(t, evBase, "run_apply_ok", "tst_checkout_promo_01", specPath, "ASY-RUN-LOCATOR", `- button "Apply Discount Code" [ref=e4]`, 200)
+
+		deps := Dependencies{
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{res: runner.RunResult{FinalState: runner.StatePassRecord, Passed: true, LLMCalls: 0}}, nil
+			},
+		}
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"heal", "--evidence-dir", evBase, "--apply-approved", "--approver", "analyst", "--json", "run_apply_ok"}, &out, &errBuf, deps)
+		if code != ExitOK {
+			t.Fatalf("expected exit 0, got %d (stderr=%s out=%s)", code, errBuf.String(), out.String())
+		}
+		updated, err := spec.LoadFile(specPath)
+		if err != nil {
+			t.Fatalf("LoadFile updated spec: %v", err)
+		}
+		if updated.Steps[2].Target.Primary.Name != "Apply Discount Code" {
+			t.Fatalf("expected healed button name, got %q", updated.Steps[2].Target.Primary.Name)
+		}
+	})
+}
+
+type runnerFunc func(ctx context.Context, sp *spec.TestSpec) (runner.RunResult, error)
+
+func (f runnerFunc) Execute(ctx context.Context, sp *spec.TestSpec) (runner.RunResult, error) {
+	return f(ctx, sp)
 }

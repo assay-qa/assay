@@ -30,6 +30,7 @@ type Dependencies struct {
 	LookPath      LookPathFunc
 	RunnerFactory RunnerFactory
 	TriageRouter  *model.RoleRouter
+	HealRouter    *model.RoleRouter
 }
 
 // Execute runs the assay CLI with args and returns a canonical exit code (0..3).
@@ -64,7 +65,9 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runGC(rest, stdout, stderr)
 	case "triage":
 		return runTriage(rest, stdout, stderr, deps)
-	case "init", "studio", "heal", "coverage", "eval":
+	case "heal":
+		return runHeal(rest, stdout, stderr, deps)
+	case "init", "studio", "coverage", "eval":
 		fmt.Fprintf(stderr, "assay %s: not yet implemented in Phase 0 skeleton (planned for Phase 1)\n", cmd)
 		return ExitConfigOrInfra
 	default:
@@ -104,6 +107,7 @@ Usage:
 Available Commands:
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
   gc          Prune old local Evidence Bundles while keeping newest runs
+  heal        Propose & apply approval-gated JSON Patch repairs with ROLE-06
   run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)
   triage      Classify failed Evidence Bundles with ROLE-05
   validate    Validate one or more *.assay.json specs against assay.test.v1
@@ -113,7 +117,6 @@ Available Commands:
 Planned Phase 1 Commands:
   init        Scaffold assay.config.json, tests/, and CI workflow
   studio      Launch local Authoring Studio & authenticated WS proxy (ADR-011)
-  heal        Propose approval-gated JSON Patch repairs with ROLE-06
   coverage    Compute AC coverage matrix (ROLE-07 + acRefs)
   eval        Run the Model SPI golden evaluation harness
 `)

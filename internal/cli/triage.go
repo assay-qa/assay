@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/triage"
 )
 
@@ -52,12 +51,7 @@ func runTriage(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	router := deps.TriageRouter
 	if router == nil && strings.TrimSpace(*configPath) != "" {
-		cfg, cfgErr := model.LoadConfig(strings.TrimSpace(*configPath))
-		if cfgErr != nil {
-			fmt.Fprintf(stderr, "triage: %v\n", cfgErr)
-			return ExitConfigOrInfra
-		}
-		built, bErr := model.BuildRouterFromConfig(cfg)
+		built, bErr := buildRouterFromConfigPath(*configPath)
 		if bErr != nil {
 			fmt.Fprintf(stderr, "triage: %v\n", bErr)
 			return ExitConfigOrInfra

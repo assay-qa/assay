@@ -1,13 +1,23 @@
 BINARY := bin/assay
 PKG := ./cmd/assay
 
-.PHONY: all build test vet validate-examples doctor clean
+.PHONY: all build build-studio studio-build studio-test test vet validate-examples doctor clean
 
 all: vet test build
 
 build:
 	@mkdir -p bin
 	go build -o $(BINARY) $(PKG)
+
+studio-build:
+	cd studio && npm run build
+
+studio-test:
+	cd studio && npm run typecheck && npm test
+
+build-studio: studio-build
+	@mkdir -p bin
+	go build -tags embed_studio -o $(BINARY) $(PKG)
 
 test:
 	go test -race -v ./...

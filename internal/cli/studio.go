@@ -14,6 +14,7 @@ import (
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/studio"
+	studioassets "github.com/assay-qa/assay/studio"
 )
 
 func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -106,6 +107,7 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		TriageRouter:     triageRouter,
 		HealRouter:       healRouter,
 		SnapshotProvider: snapProv,
+		StaticFS:         studioassets.DistFS(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "studio: %v\n", err)

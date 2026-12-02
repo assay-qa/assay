@@ -69,7 +69,9 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runInit(rest, stdout, stderr, deps)
 	case "heal":
 		return runHeal(rest, stdout, stderr, deps)
-	case "studio", "coverage", "eval":
+	case "studio":
+		return runStudio(rest, stdout, stderr, deps)
+	case "coverage", "eval":
 		fmt.Fprintf(stderr, "assay %s: not yet implemented in Phase 0 skeleton (planned for Phase 1)\n", cmd)
 		return ExitConfigOrInfra
 	default:
@@ -112,13 +114,13 @@ Available Commands:
   heal        Propose & apply approval-gated JSON Patch repairs with ROLE-06
   init        Scaffold assay.config.json, tests/, and CI workflow
   run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)
+  studio      Launch local Authoring Studio & authenticated WS proxy (ADR-011)
   triage      Classify failed Evidence Bundles with ROLE-05
   validate    Validate one or more *.assay.json specs against assay.test.v1
   version     Print Assay CLI version metadata
   help        Show this help message
 
 Planned Phase 1 Commands:
-  studio      Launch local Authoring Studio & authenticated WS proxy (ADR-011)
   coverage    Compute AC coverage matrix (ROLE-07 + acRefs)
   eval        Run the Model SPI golden evaluation harness
 `)

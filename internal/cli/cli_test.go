@@ -93,12 +93,27 @@ func TestValidateValidAndInvalid(t *testing.T) {
 
 func TestUnknownAndPlannedCommands(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	if code := ExecuteWithDeps([]string{"studio"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+	if code := ExecuteWithDeps([]string{"coverage"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
 		t.Fatalf("expected exit %d for planned stub, got %d", ExitConfigOrInfra, code)
 	}
 	errBuf.Reset()
 	if code := ExecuteWithDeps([]string{"bogus"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
 		t.Fatalf("expected exit %d for unknown command, got %d", ExitConfigOrInfra, code)
+	}
+}
+
+func TestStudioCommandValidation(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := ExecuteWithDeps([]string{"studio", "--port", "70000"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+		t.Fatalf("expected exit %d for invalid studio port, got %d", ExitConfigOrInfra, code)
+	}
+	errBuf.Reset()
+	if code := ExecuteWithDeps([]string{"studio", "extra-arg"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+		t.Fatalf("expected exit %d for unexpected positional arg, got %d", ExitConfigOrInfra, code)
+	}
+	errBuf.Reset()
+	if code := ExecuteWithDeps([]string{"studio", "--config", filepath.Join(t.TempDir(), "missing.json")}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+		t.Fatalf("expected exit %d for missing --config, got %d", ExitConfigOrInfra, code)
 	}
 }
 

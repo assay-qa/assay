@@ -4,6 +4,7 @@ import { STARTER_SPEC } from '../lib/defaults';
 import { validateSpec } from '../lib/validateSpec';
 import { StudioWSClient } from '../lib/wsClient';
 import { WorkspaceView } from '../components/WorkspaceView';
+import { GenerateWizardView } from '../components/GenerateWizardView';
 import { EvidenceTriageView } from '../components/EvidenceTriageView';
 import { HealDiffModal } from '../components/HealDiffModal';
 import type { ApprovalItem, RunRecord, TestSpec } from '../types/assay';
@@ -215,5 +216,127 @@ describe('EvidenceTriageView (SCR-03) and HealDiffModal (SCR-04)', () => {
 
     fireEvent.click(approveBtn);
     expect(onDecide).toHaveBeenCalledWith('run_drift_1:tst_checkout', 'APPROVE', 'lead', '');
+  });
+});
+
+describe('GenerateWizardView (SCR-02)', () => {
+  it('drafts ROLE-01 outlines, compiles durable ADR-004 locators, and saves into workspace', async () => {
+    const generatedSpec: TestSpec = {
+      schemaVersion: 'assay.test.v1',
+      id: 'pay-142-promo',
+      title: 'Apply 20% promo',
+      driver: 'web',
+      metadata: {
+        acRefs: ['PAY-142', 'AC-1'],
+        authoredBy: 'assay-generate',
+      },
+      steps: [
+        {
+          id: 'step_1',
+          order: 1,
+          intent: 'Open checkout page',
+          driverTarget: 'web',
+          action: 'open',
+          input: { url: '{{BASE_URL}}' },
+        },
+        {
+          id: 'step_2',
+          order: 2,
+          intent: 'Click Apply promo button',
+          driverTarget: 'web',
+          action: 'click',
+          target: {
+            primary: { by: 'testid', value: 'promo-apply-btn' },
+            fallbacks: [{ by: 'role', role: 'button', name: 'Apply', exact: true }],
+          },
+          assertions: [{ id: 'step_2_ac_1', mode: 'hard', kind: 'visible', acClauseId: 'AC-1' }],
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/v1/generate' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body));
+        if (body.draftOnly) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                acs: [
+                  { id: 'AC-1', text: 'Valid 20% promo updates cart total' },
+                  { id: 'AC-2', text: 'Invalid promo displays inline error' },
+                ],
+                outlines: [
+                  {
+                    title: 'Valid 20% promo updates cart total',
+                    acRefs: ['AC-1'],
+                    steps: [{ intent: 'Click Apply promo button', action: 'click', targetHint: 'Apply' }],
+                  },
+                  {
+                    title: 'Invalid promo displays inline error',
+                    acRefs: ['AC-2'],
+                    steps: [{ intent: 'Verify error banner', action: 'click', targetHint: 'Error' }],
+                  },
+                ],
+                plannerSource: 'role-01',
+                model: 'r1-test',
+                costUsd: 0.0012,
+              }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              acs: [{ id: 'AC-1', text: 'Valid 20% promo updates cart total' }],
+              outlines: body.outlines ?? [],
+              spec: generatedSpec,
+              specJson: JSON.stringify(generatedSpec, null, 2),
+              suggestedPath: 'tests/pay-142-promo.assay.json',
+              plannerSource: 'role-01',
+              compilerSource: 'role-02',
+              costUsd: 0.0024,
+            }),
+        };
+      }
+      if (url === '/api/v1/specs' && init?.method === 'PUT') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ saved: true, path: 'tests/pay-142-promo.assay.json', id: 'pay-142-promo' }),
+        };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onOpenCompiledSpec = vi.fn();
+    render(<GenerateWizardView onOpenCompiledSpec={onOpenCompiledSpec} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Draft Outlines (ROLE-01)' }));
+    await screen.findByLabelText('Select AC-1');
+
+    // Uncheck AC-2 so only AC-1 is compiled.
+    fireEvent.click(screen.getByLabelText('Select AC-2'));
+    fireEvent.click(screen.getByRole('button', { name: 'Compile Selected (ROLE-02)' }));
+
+    await screen.findByText('schema valid (assay.test.v1)');
+    expect(screen.getByText('testid=promo-apply-btn')).toBeInTheDocument();
+
+    const saveBtn = screen.getByRole('button', { name: 'Save & Open in Workspace' });
+    fireEvent.click(saveBtn);
+    await vi.waitFor(() => {
+      expect(onOpenCompiledSpec).toHaveBeenCalledWith(
+        'tests/pay-142-promo.assay.json',
+        generatedSpec,
+        expect.stringContaining('tests/pay-142-promo.assay.json'),
+      );
+      expect(screen.getByRole('button', { name: 'Save & Open in Workspace' })).not.toBeDisabled();
+    });
+
+    vi.unstubAllGlobals();
   });
 });

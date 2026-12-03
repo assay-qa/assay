@@ -42,7 +42,7 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 
 	var sharedRouter *model.RoleRouter
-	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil) {
+	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil || deps.GenerateRouter == nil) {
 		built, err := buildRouterFromConfigPath(*configPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "studio: %v\n", err)
@@ -57,6 +57,10 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	healRouter := deps.HealRouter
 	if healRouter == nil {
 		healRouter = sharedRouter
+	}
+	generateRouter := deps.GenerateRouter
+	if generateRouter == nil {
+		generateRouter = sharedRouter
 	}
 
 	var browserBin string
@@ -97,17 +101,19 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 
 	srv, err := studio.NewServer(studio.Config{
-		Port:             *port,
-		WorkDir:          strings.TrimSpace(*workDir),
-		EvidenceDir:      strings.TrimSpace(*evidenceDir),
-		EnvName:          strings.TrimSpace(*envName),
-		BaseURL:          strings.TrimSpace(*baseURL),
-		UpstreamWSURL:    strings.TrimSpace(*upstreamWS),
-		RunnerFactory:    studioFactory,
-		TriageRouter:     triageRouter,
-		HealRouter:       healRouter,
-		SnapshotProvider: snapProv,
-		StaticFS:         studioassets.DistFS(),
+		Port:                   *port,
+		WorkDir:                strings.TrimSpace(*workDir),
+		EvidenceDir:            strings.TrimSpace(*evidenceDir),
+		EnvName:                strings.TrimSpace(*envName),
+		BaseURL:                strings.TrimSpace(*baseURL),
+		UpstreamWSURL:          strings.TrimSpace(*upstreamWS),
+		RunnerFactory:          studioFactory,
+		TriageRouter:           triageRouter,
+		HealRouter:             healRouter,
+		GenerateRouter:         generateRouter,
+		GenerateSnapshotSource: deps.SnapshotSource,
+		SnapshotProvider:       snapProv,
+		StaticFS:               studioassets.DistFS(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "studio: %v\n", err)

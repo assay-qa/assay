@@ -6,6 +6,7 @@ import (
 	"io"
 	"os/exec"
 
+	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/version"
@@ -27,10 +28,12 @@ type RunnerFactory func(cfg RunConfig) (runner.Runner, error)
 
 // Dependencies injects host lookups and runner factories for deterministic testing.
 type Dependencies struct {
-	LookPath      LookPathFunc
-	RunnerFactory RunnerFactory
-	TriageRouter  *model.RoleRouter
-	HealRouter    *model.RoleRouter
+	LookPath       LookPathFunc
+	RunnerFactory  RunnerFactory
+	TriageRouter   *model.RoleRouter
+	HealRouter     *model.RoleRouter
+	GenerateRouter *model.RoleRouter
+	SnapshotSource generate.SnapshotSource
 }
 
 // Execute runs the assay CLI with args and returns a canonical exit code (0..3).
@@ -69,6 +72,8 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runInit(rest, stdout, stderr, deps)
 	case "heal":
 		return runHeal(rest, stdout, stderr, deps)
+	case "generate":
+		return runGenerate(rest, stdout, stderr, deps)
 	case "studio":
 		return runStudio(rest, stdout, stderr, deps)
 	case "coverage", "eval":
@@ -111,6 +116,7 @@ Usage:
 Available Commands:
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
   gc          Prune old local Evidence Bundles while keeping newest runs
+  generate    Draft and compile *.assay.json specs from ACs with ROLE-01/ROLE-02
   heal        Propose & apply approval-gated JSON Patch repairs with ROLE-06
   init        Scaffold assay.config.json, tests/, and CI workflow
   run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)

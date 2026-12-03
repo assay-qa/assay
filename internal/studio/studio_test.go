@@ -713,3 +713,114 @@ func TestSnapshotTapAndAuthUnit(t *testing.T) {
 		t.Fatalf("expected masked secret input, got st=%+v ok=%v err=%v", st2, ok, err)
 	}
 }
+
+func TestStudioGenerateEndpointSecurityAndWorkflow(t *testing.T) {
+	workDir := t.TempDir()
+	router := model.NewRoleRouter(model.RouterOptions{
+		Providers: map[model.RoleID][]model.ModelProvider{
+			model.RolePlanner: {&mockCLIProvider{
+				name:    "studio-planner",
+				content: `{"outlines":[{"title":"Apply 20% promo","acRefs":["AC-1"],"steps":[{"intent":"Click Apply","action":"click","targetHint":"Apply"}]}]}`,
+			}},
+			model.RoleActor: {&mockCLIProvider{
+				name:    "studio-actor",
+				content: `{"command":"click","primaryLocator":{"by":"ref","value":"@e4"},"fallbackLocators":[],"confidence":0.95,"requiresHeaded":false}`,
+			}},
+		},
+	})
+
+	srv := startTestStudioServer(t, Config{
+		WorkDir:        workDir,
+		BaseURL:        "http://127.0.0.1:4173",
+		GenerateRouter: router,
+		SnapshotProvider: &stubSnapshotProvider{
+			nodes: []AXNode{
+				{Ref: "@e4", Role: "button", Name: "Apply", TestID: "promo-apply-btn"},
+			},
+		},
+	})
+
+	// 1. Reject unauthenticated request.
+	unauthClient := newTestHTTPClient()
+	unauthReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(`{"acText":"AC-1: Apply"}`))
+	unauthReq.Header.Set("Origin", srv.URL())
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthResp, err := unauthClient.Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauthenticated POST failed: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without session cookie, got %d", unauthResp.StatusCode)
+	}
+
+	client := newAuthenticatedClient(t, srv)
+
+	// 2. Empty input returns 400 ASY-VAL-001.
+	emptyReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(`{}`))
+	emptyReq.Header.Set("Origin", srv.URL())
+	emptyReq.Header.Set("Content-Type", "application/json")
+	emptyResp, err := client.Do(emptyReq)
+	if err != nil {
+		t.Fatalf("empty POST failed: %v", err)
+	}
+	emptyBytes, _ := io.ReadAll(emptyResp.Body)
+	_ = emptyResp.Body.Close()
+	if emptyResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(emptyBytes), "ASY-VAL-001") {
+		t.Fatalf("expected 400 ASY-VAL-001, got status=%d body=%s", emptyResp.StatusCode, string(emptyBytes))
+	}
+
+	// 3. Reject path traversal on savePath (403 ASY-STUDIO-PATH).
+	travReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(`{"acText":"AC-1: Apply promo","savePath":"../escape.assay.json"}`))
+	travReq.Header.Set("Origin", srv.URL())
+	travReq.Header.Set("Content-Type", "application/json")
+	travResp, err := client.Do(travReq)
+	if err != nil {
+		t.Fatalf("traversal POST failed: %v", err)
+	}
+	_ = travResp.Body.Close()
+	if travResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for escaping savePath, got %d", travResp.StatusCode)
+	}
+
+	// 4. Stage 1 DraftOnly returns outlines without writing files.
+	draftReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(`{"acText":"AC-1: Apply 20% promo","draftOnly":true}`))
+	draftReq.Header.Set("Origin", srv.URL())
+	draftReq.Header.Set("Content-Type", "application/json")
+	draftResp, err := client.Do(draftReq)
+	if err != nil {
+		t.Fatalf("draft POST failed: %v", err)
+	}
+	draftBytes, _ := io.ReadAll(draftResp.Body)
+	_ = draftResp.Body.Close()
+	if draftResp.StatusCode != http.StatusOK || !strings.Contains(string(draftBytes), `"plannerSource":"role-01"`) {
+		t.Fatalf("expected 200 ROLE-01 draft, got status=%d body=%s", draftResp.StatusCode, string(draftBytes))
+	}
+
+	// 5. Stage 2 Compile + savePath resolves @e4 via SnapshotProvider and writes valid JSON inside workDir.
+	compReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(`{"acText":"AC-1: Apply 20% promo","savePath":"tests/promo.assay.json"}`))
+	compReq.Header.Set("Origin", srv.URL())
+	compReq.Header.Set("Content-Type", "application/json")
+	compResp, err := client.Do(compReq)
+	if err != nil {
+		t.Fatalf("compile POST failed: %v", err)
+	}
+	compBytes, _ := io.ReadAll(compResp.Body)
+	_ = compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 compile, got status=%d body=%s", compResp.StatusCode, string(compBytes))
+	}
+	if !strings.Contains(string(compBytes), `"saved":true`) || !strings.Contains(string(compBytes), "promo-apply-btn") {
+		t.Fatalf("expected saved spec with durable testid locator, got %s", string(compBytes))
+	}
+	if strings.Contains(string(compBytes), `@e4`) {
+		t.Fatalf("compiled API payload leaked raw @e4 locator: %s", string(compBytes))
+	}
+	savedDisk, err := os.ReadFile(filepath.Join(workDir, "tests", "promo.assay.json"))
+	if err != nil {
+		t.Fatalf("expected saved spec on disk: %v", err)
+	}
+	if !strings.Contains(string(savedDisk), `"promo-apply-btn"`) {
+		t.Fatalf("expected saved disk spec to contain durable locator, got %s", string(savedDisk))
+	}
+}

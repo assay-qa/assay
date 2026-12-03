@@ -2,11 +2,13 @@ package verifier
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/spec"
 )
 
@@ -201,4 +203,282 @@ func TestSoftNeverSilentPass(t *testing.T) {
 	if res.Verdict != VerdictNeedsReview || res.CostUSD != 0 {
 		t.Fatalf("expected NEEDS_REVIEW with $0 cost, got %+v", res)
 	}
+}
+
+type extendedStubProbe struct {
+	stubProbe
+	enabled    bool
+	checked    bool
+	violations []driver.A11yViolation
+	pixelDiff  driver.PixelDiffResult
+}
+
+func (e *extendedStubProbe) ElementEnabled(context.Context, spec.Target) (bool, error) {
+	return e.enabled, nil
+}
+func (e *extendedStubProbe) ElementChecked(context.Context, spec.Target) (bool, error) {
+	return e.checked, nil
+}
+func (e *extendedStubProbe) A11yViolations(context.Context) ([]driver.A11yViolation, error) {
+	return e.violations, nil
+}
+func (e *extendedStubProbe) DiffScreenshot(context.Context, string, float64) (driver.PixelDiffResult, error) {
+	return e.pixelDiff, nil
+}
+
+type stubModelProvider struct {
+	name     string
+	requests []model.RoleRequest
+	fn       func(req model.RoleRequest) (model.ProviderResponse, error)
+}
+
+func (p *stubModelProvider) Name() string { return p.name }
+
+func (p *stubModelProvider) CompleteJSON(_ context.Context, req model.RoleRequest) (model.ProviderResponse, error) {
+	p.requests = append(p.requests, req)
+	return p.fn(req)
+}
+
+func TestExtendedHardAssertions(t *testing.T) {
+	probe := &extendedStubProbe{
+		stubProbe: stubProbe{url: "http://127.0.0.1:4123/checkout"},
+		enabled:   false,
+		checked:   true,
+		violations: []driver.A11yViolation{
+			{ID: "label", Impact: "critical"},
+			{ID: "color-contrast", Impact: "serious"},
+		},
+		pixelDiff: driver.PixelDiffResult{
+			MismatchRatio:    0.042,
+			MismatchedPixels: 310,
+			DiffPath:         "diff.png",
+		},
+	}
+	v := NewHardVerifier(probe, HardOptions{
+		PollTimeout:  30 * time.Millisecond,
+		PollInterval: 5 * time.Millisecond,
+	})
+	ctx := context.Background()
+	tgt := &spec.Target{Primary: spec.Locator{By: "testid", Value: "submit-btn"}}
+
+	// 1. disabled passes when enabled=false; enabled fails.
+	res, err := v.EvaluateHard(ctx, spec.Assertion{ID: "h_dis", Mode: "hard", Kind: "disabled", Target: tgt})
+	if err != nil || res.Verdict != VerdictPass {
+		t.Fatalf("disabled pass failed: %+v err=%v", res, err)
+	}
+	res, err = v.EvaluateHard(ctx, spec.Assertion{ID: "h_en_fail", Mode: "hard", Kind: "enabled", Target: tgt})
+	if err != nil || res.Verdict != VerdictFail {
+		t.Fatalf("enabled fail expected: %+v err=%v", res, err)
+	}
+
+	probe.enabled = true
+	res, err = v.EvaluateHard(ctx, spec.Assertion{ID: "h_en_ok", Mode: "hard", Kind: "enabled", Target: tgt})
+	if err != nil || res.Verdict != VerdictPass {
+		t.Fatalf("enabled pass failed: %+v err=%v", res, err)
+	}
+
+	// 2. checked passes when checked=true, fails when expected=false.
+	res, err = v.EvaluateHard(ctx, spec.Assertion{ID: "h_chk_ok", Mode: "hard", Kind: "checked", Target: tgt, Expected: true})
+	if err != nil || res.Verdict != VerdictPass {
+		t.Fatalf("checked pass failed: %+v err=%v", res, err)
+	}
+	res, err = v.EvaluateHard(ctx, spec.Assertion{ID: "h_chk_fail", Mode: "hard", Kind: "checked", Target: tgt, Expected: false})
+	if err != nil || res.Verdict != VerdictFail {
+		t.Fatalf("checked fail expected: %+v err=%v", res, err)
+	}
+
+	// 3. a11y_max_violations pass & structured fail.
+	res, err = v.EvaluateHard(ctx, spec.Assertion{ID: "h_a11y_ok", Mode: "hard", Kind: "a11y_max_violations", Expected: 2})
+	if err != nil || res.Verdict != VerdictPass || res.Actual != "2" {
+		t.Fatalf("a11y pass failed: %+v err=%v", res, err)
+	}
+	res, err = v.EvaluateHard(ctx, spec.Assertion{ID: "h_a11y_fail", Mode: "hard", Kind: "a11y_max_violations", Expected: 0})
+	if err != nil || res.Verdict != VerdictFail || !strings.Contains(res.Error, "label(critical)") {
+		t.Fatalf("a11y fail should include structured violation summary: %+v err=%v", res, err)
+	}
+
+	// 4. pixel_diff_max fail & pass.
+	res, err = v.EvaluateHard(ctx, spec.Assertion{
+		ID:        "h_pix_fail",
+		Mode:      "hard",
+		Kind:      "pixel_diff_max",
+		URLFilter: "/tmp/base.png",
+		Expected:  0.02,
+	})
+	if err != nil || res.Verdict != VerdictFail || !strings.Contains(res.Error, "diff=diff.png") {
+		t.Fatalf("pixel_diff_max fail expected diff details: %+v err=%v", res, err)
+	}
+	res, err = v.EvaluateHard(ctx, spec.Assertion{
+		ID:   "h_pix_ok",
+		Mode: "hard",
+		Kind: "pixel_diff_max",
+		Expected: map[string]any{
+			"maxRatio":     0.05,
+			"baselinePath": "/tmp/base.png",
+		},
+	})
+	if err != nil || res.Verdict != VerdictPass {
+		t.Fatalf("pixel_diff_max pass failed: %+v err=%v", res, err)
+	}
+}
+
+func TestSoftJudgesRole03Role04GatingAndDisagreement(t *testing.T) {
+	ctx := context.Background()
+	probe := &extendedStubProbe{
+		stubProbe: stubProbe{
+			url:   "http://127.0.0.1:4123/checkout",
+			texts: []string{"Order Confirmed #ORD-42"},
+			requests: []driver.NetworkRequest{
+				{RequestID: "r1", Method: "POST", URL: "/api/orders"},
+			},
+		},
+	}
+
+	t.Run("role04_ai_judged_and_grounded_with_nonce", func(t *testing.T) {
+		p4 := &stubModelProvider{
+			name: "p4",
+			fn: func(req model.RoleRequest) (model.ProviderResponse, error) {
+				if !strings.Contains(req.UserPrompt, "AGENT_BROWSER_PAGE_CONTENT") {
+					t.Fatalf("expected ADR-009 nonce boundaries on ROLE-04 prompt")
+				}
+				return model.ProviderResponse{
+					Provider:  "p4",
+					Model:     "judge-fast",
+					TokensIn:  100,
+					TokensOut: 50,
+					Content:   `{"verdict":"PASS","confidence":0.94,"citedEvidenceIds":["snapshot_current","net_req#0"],"reasoning":"Confirmation text and order POST match expectation."}`,
+				}, nil
+			},
+		}
+		router := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{model.RoleAssertionJudge: {p4}},
+			PricingByProvider: map[string]model.Pricing{
+				"p4": {InputPer1M: 1.0, OutputPer1M: 2.0},
+			},
+		})
+		v := NewHardVerifier(probe, HardOptions{Router: router, Origin: "http://127.0.0.1:4123"})
+		res, err := v.EvaluateSoft(ctx, spec.Assertion{
+			ID:       "s_judge",
+			Mode:     "soft",
+			Kind:     "semantic_match",
+			Expected: "Confirmation banner matches submitted order",
+		}, "- heading \"Order Confirmed\"")
+		if err != nil {
+			t.Fatalf("EvaluateSoft err: %v", err)
+		}
+		if res.Verdict != VerdictAIJudged || res.Confidence == nil || *res.Confidence < 0.90 || res.CostUSD <= 0 {
+			t.Fatalf("expected AI_JUDGED with cost > 0, got %+v", res)
+		}
+	})
+
+	t.Run("low_confidence_or_inconclusive_or_hallucinated_citation_yields_needs_review", func(t *testing.T) {
+		// 1. Confidence < 0.80 -> NEEDS_REVIEW
+		routerLow := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleAssertionJudge: {&stubModelProvider{
+					name: "p4-low",
+					fn: func(model.RoleRequest) (model.ProviderResponse, error) {
+						return model.ProviderResponse{
+							Provider: "p4-low",
+							Content:  `{"verdict":"PASS","confidence":0.74,"citedEvidenceIds":["snapshot_current"],"reasoning":"Looks mostly right"}`,
+						}, nil
+					},
+				}},
+			},
+		})
+		vLow := NewHardVerifier(probe, HardOptions{Router: routerLow})
+		resLow, _ := vLow.EvaluateSoft(ctx, spec.Assertion{ID: "s_low", Mode: "soft", Kind: "semantic_match", Expected: "ok"}, "snap")
+		if resLow.Verdict != VerdictNeedsReview {
+			t.Fatalf("expected NEEDS_REVIEW when confidence 0.74 < 0.80, got %+v", resLow)
+		}
+
+		// 2. INCONCLUSIVE -> NEEDS_REVIEW
+		routerInc := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleVisualVerifier: {&stubModelProvider{
+					name: "p3-inc",
+					fn: func(model.RoleRequest) (model.ProviderResponse, error) {
+						return model.ProviderResponse{
+							Provider: "p3-inc",
+							Content:  `{"verdict":"INCONCLUSIVE","confidence":0.95,"regionBoxes":[],"citedDiffMetrics":["mismatchRatio=0.01"],"reasoning":"Overlay obscures card"}`,
+						}, nil
+					},
+				}},
+			},
+		})
+		vInc := NewHardVerifier(probe, HardOptions{Router: routerInc})
+		resInc, _ := vInc.EvaluateSoft(ctx, spec.Assertion{ID: "s_inc", Mode: "soft", Kind: "visual_judge", Expected: "no overlap"}, "visual")
+		if resInc.Verdict != VerdictNeedsReview {
+			t.Fatalf("expected NEEDS_REVIEW on INCONCLUSIVE, got %+v", resInc)
+		}
+
+		// 3. Hallucinated citedEvidenceIds rejected by ASY-MOD-SCHEMA -> fail-safe NEEDS_REVIEW
+		routerHall := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleAssertionJudge: {&stubModelProvider{
+					name: "p4-hall",
+					fn: func(model.RoleRequest) (model.ProviderResponse, error) {
+						return model.ProviderResponse{
+							Provider: "p4-hall",
+							Content:  `{"verdict":"PASS","confidence":0.99,"citedEvidenceIds":["invented_fake_id"],"reasoning":"Trust me"}`,
+						}, nil
+					},
+				}},
+			},
+		})
+		vHall := NewHardVerifier(probe, HardOptions{Router: routerHall})
+		resHall, _ := vHall.EvaluateSoft(ctx, spec.Assertion{ID: "s_hall", Mode: "soft", Kind: "semantic_match", Expected: "ok"}, "snap")
+		if resHall.Verdict != VerdictNeedsReview || !strings.Contains(resHall.Error, model.ErrCodeSchema) {
+			t.Fatalf("expected NEEDS_REVIEW with ASY-MOD-SCHEMA on hallucinated citation, got %+v", resHall)
+		}
+	})
+
+	t.Run("role03_visual_pass_and_composite_disagreement_needs_review", func(t *testing.T) {
+		routerAgree := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleVisualVerifier: {&stubModelProvider{
+					name: "p3-ok",
+					fn: func(model.RoleRequest) (model.ProviderResponse, error) {
+						return model.ProviderResponse{
+							Provider: "p3-ok",
+							Content:  `{"verdict":"PASS","confidence":0.91,"regionBoxes":[{"x":10,"y":20,"w":120,"h":40}],"citedDiffMetrics":["mismatchRatio=0.002"],"reasoning":"No layout regression"}`,
+						}, nil
+					},
+				}},
+			},
+		})
+		vVis := NewHardVerifier(probe, HardOptions{Router: routerAgree})
+		resVis, _ := vVis.EvaluateSoft(ctx, spec.Assertion{ID: "s_vis", Mode: "soft", Kind: "visual_judge", Expected: "clean layout"}, "diff")
+		if resVis.Verdict != VerdictAIJudged || len(resVis.RegionBoxes) != 1 || resVis.JudgeRole != "ROLE-03" {
+			t.Fatalf("expected ROLE-03 AI_JUDGED with regionBoxes, got %+v", resVis)
+		}
+
+		routerDisagree := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleVisualVerifier: {&stubModelProvider{
+					name: "p3-fail",
+					fn: func(model.RoleRequest) (model.ProviderResponse, error) {
+						return model.ProviderResponse{
+							Provider: "p3-fail",
+							Content:  `{"verdict":"FAIL","confidence":0.90,"regionBoxes":[{"x":0,"y":0,"w":80,"h":20}],"citedDiffMetrics":["overlap=true"],"reasoning":"Badge overlaps total"}`,
+						}, nil
+					},
+				}},
+				model.RoleAssertionJudge: {&stubModelProvider{
+					name: "p4-pass",
+					fn: func(model.RoleRequest) (model.ProviderResponse, error) {
+						return model.ProviderResponse{
+							Provider: "p4-pass",
+							Content:  `{"verdict":"PASS","confidence":0.95,"citedEvidenceIds":["snapshot_current"],"reasoning":"Text nodes exist"}`,
+						}, nil
+					},
+				}},
+			},
+		})
+		vComp := NewHardVerifier(probe, HardOptions{Router: routerDisagree})
+		resComp, _ := vComp.EvaluateSoft(ctx, spec.Assertion{ID: "s_comp", Mode: "soft", Kind: "composite_soft", Expected: "Badge readable without overlap"}, "snap")
+		if resComp.Verdict != VerdictNeedsReview || !strings.Contains(resComp.Error, "disagreement") || resComp.JudgeRole != "ROLE-03+ROLE-04" {
+			t.Fatalf("expected NEEDS_REVIEW on ROLE-03 vs ROLE-04 disagreement, got %+v", resComp)
+		}
+	})
 }

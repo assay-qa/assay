@@ -90,6 +90,24 @@ type PageError struct {
 	Stack   string `json:"stack,omitempty"`
 }
 
+// A11yViolation represents one accessibility rule violation returned by `agent-browser a11y --json`.
+type A11yViolation struct {
+	ID          string `json:"id,omitempty"`
+	Impact      string `json:"impact,omitempty"`
+	Description string `json:"description,omitempty"`
+	Help        string `json:"help,omitempty"`
+	Nodes       int    `json:"nodes,omitempty"`
+}
+
+// PixelDiffResult summarizes a `diff screenshot --baseline` comparison.
+type PixelDiffResult struct {
+	MismatchRatio    float64 `json:"mismatchRatio"`
+	MismatchedPixels int     `json:"mismatchedPixels,omitempty"`
+	DiffPath         string  `json:"diffPath,omitempty"`
+	BaselinePath     string  `json:"baselinePath,omitempty"`
+	CurrentPath      string  `json:"currentPath,omitempty"`
+}
+
 // Box captures element bounding coordinates in CSS pixels.
 type Box struct {
 	X      float64 `json:"x"`
@@ -123,4 +141,12 @@ type WebProbe interface {
 	ConsoleMessages(ctx context.Context) ([]ConsoleMessage, error)
 	PageErrors(ctx context.Context) ([]PageError, error)
 	AbortedMockPatterns() []string
+}
+
+// ExtendedWebProbe exposes deterministic state, accessibility, and screenshot diff probes (TSD-MOD-06).
+type ExtendedWebProbe interface {
+	ElementEnabled(ctx context.Context, target spec.Target) (bool, error)
+	ElementChecked(ctx context.Context, target spec.Target) (bool, error)
+	A11yViolations(ctx context.Context) ([]A11yViolation, error)
+	DiffScreenshot(ctx context.Context, baselinePath string, threshold float64) (PixelDiffResult, error)
 }

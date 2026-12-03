@@ -30,6 +30,7 @@ type RunnerFactory func(cfg RunConfig) (runner.Runner, error)
 type Dependencies struct {
 	LookPath       LookPathFunc
 	RunnerFactory  RunnerFactory
+	VerifierRouter *model.RoleRouter
 	TriageRouter   *model.RoleRouter
 	HealRouter     *model.RoleRouter
 	GenerateRouter *model.RoleRouter

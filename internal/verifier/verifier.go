@@ -20,19 +20,30 @@ const (
 	VerdictAIJudged    Verdict = "AI_JUDGED"
 )
 
+// RegionBox marks a visual bounding box highlighted by ROLE-03.
+type RegionBox struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+}
+
 // AssertionResult captures pass/fail state, cited evidence, and LLM cost accounting.
 type AssertionResult struct {
-	AssertionID      string   `json:"assertionId"`
-	Kind             string   `json:"kind,omitempty"`
-	Mode             string   `json:"mode"`
-	Verdict          Verdict  `json:"verdict"`
-	Confidence       *float64 `json:"confidence,omitempty"`
-	CitedEvidenceIDs []string `json:"citedEvidenceIds,omitempty"`
-	Actual           string   `json:"actual,omitempty"`
-	Expected         string   `json:"expected,omitempty"`
-	Error            string   `json:"error,omitempty"`
-	DurationMS       int64    `json:"durationMs,omitempty"`
-	CostUSD          float64  `json:"costUsd"`
+	AssertionID      string      `json:"assertionId"`
+	Kind             string      `json:"kind,omitempty"`
+	Mode             string      `json:"mode"`
+	Verdict          Verdict     `json:"verdict"`
+	Confidence       *float64    `json:"confidence,omitempty"`
+	CitedEvidenceIDs []string    `json:"citedEvidenceIds,omitempty"`
+	Reasoning        string      `json:"reasoning,omitempty"`
+	JudgeRole        string      `json:"judgeRole,omitempty"`
+	RegionBoxes      []RegionBox `json:"regionBoxes,omitempty"`
+	Actual           string      `json:"actual,omitempty"`
+	Expected         string      `json:"expected,omitempty"`
+	Error            string      `json:"error,omitempty"`
+	DurationMS       int64       `json:"durationMs,omitempty"`
+	CostUSD          float64     `json:"costUsd"`
 }
 
 // Verifier evaluates deterministic Hard assertions first and Soft assertions only when explicitly enabled.

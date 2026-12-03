@@ -372,3 +372,49 @@ func TestEvidenceCaptureMethods(t *testing.T) {
 		t.Fatalf("expected >= 6 capture calls, got %d", len(calls))
 	}
 }
+
+func TestExtendedWebProbeMethods(t *testing.T) {
+	var seenArgs [][]string
+	drv := NewBrowserDriver(WithCommandRunner(func(ctx context.Context, binary string, args []string, env []string) (CommandOutput, error) {
+		seenArgs = append(seenArgs, args)
+		switch {
+		case hasArg(args, "get") && hasArg(args, "count"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"count":1}}`}, nil
+		case hasArg(args, "is") && hasArg(args, "enabled"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"enabled":true}}`}, nil
+		case hasArg(args, "is") && hasArg(args, "checked"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"checked":true}}`}, nil
+		case hasArg(args, "a11y"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"violations":[{"id":"color-contrast","impact":"serious","description":"Insufficient contrast","nodes":[{"html":"<button>"}]}]}}`}, nil
+		case hasArg(args, "diff") && hasArg(args, "screenshot"):
+			return CommandOutput{Stdout: `{"success":true,"data":{"mismatchRatio":0.015,"mismatchedPixels":142,"diffPath":"/tmp/diff.png"}}`}, nil
+		default:
+			return CommandOutput{Stdout: `{"success":true,"data":{}}`}, nil
+		}
+	}))
+	_ = drv.OpenSession(context.Background(), "s-ext-probe")
+	seenArgs = nil
+
+	ctx := context.Background()
+	tgt := spec.Target{Primary: spec.Locator{By: "testid", Value: "agree-cb"}}
+
+	enabled, err := drv.ElementEnabled(ctx, tgt)
+	if err != nil || !enabled {
+		t.Fatalf("ElementEnabled unexpected: enabled=%v err=%v", enabled, err)
+	}
+	checked, err := drv.ElementChecked(ctx, tgt)
+	if err != nil || !checked {
+		t.Fatalf("ElementChecked unexpected: checked=%v err=%v", checked, err)
+	}
+	violations, err := drv.A11yViolations(ctx)
+	if err != nil || len(violations) != 1 || violations[0].ID != "color-contrast" || violations[0].Nodes != 1 {
+		t.Fatalf("A11yViolations unexpected: %+v err=%v", violations, err)
+	}
+	diffRes, err := drv.DiffScreenshot(ctx, "/tmp/baseline.png", 0.02)
+	if err != nil || diffRes.MismatchRatio != 0.015 || diffRes.MismatchedPixels != 142 || diffRes.DiffPath != "/tmp/diff.png" {
+		t.Fatalf("DiffScreenshot unexpected: %+v err=%v", diffRes, err)
+	}
+	if len(seenArgs) < 4 {
+		t.Fatalf("expected extended probe commands, got %d", len(seenArgs))
+	}
+}

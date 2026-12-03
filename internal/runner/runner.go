@@ -19,6 +19,7 @@ const (
 	StateObserveRecovery State = "OBSERVE_RECOVERY"
 	StateVerifyHard      State = "VERIFY_HARD"
 	StateJudgeSoft       State = "JUDGE_SOFT"
+	StateNeedsReview     State = "NEEDS_REVIEW"
 	StateFailRecord      State = "FAIL_RECORD"
 	StateTriageAI        State = "TRIAGE_AI"
 	StatePassRecord      State = "PASS_RECORD"
@@ -33,6 +34,7 @@ type StepResult struct {
 	Action      string                     `json:"action"`
 	State       State                      `json:"state"`
 	Passed      bool                       `json:"passed"`
+	NeedsReview bool                       `json:"needsReview,omitempty"`
 	RetriesUsed int                        `json:"retriesUsed,omitempty"`
 	MatchedBy   string                     `json:"matchedBy,omitempty"`
 	Assertions  []verifier.AssertionResult `json:"assertions,omitempty"`
@@ -49,6 +51,8 @@ type RunResult struct {
 	SessionID            string       `json:"sessionId,omitempty"`
 	FinalState           State        `json:"finalState"`
 	Passed               bool         `json:"passed"`
+	NeedsReview          bool         `json:"needsReview,omitempty"`
+	AIAssisted           bool         `json:"aiAssisted,omitempty"`
 	LLMCalls             int          `json:"llmCalls"`
 	LLMCostUSD           float64      `json:"llmCostUsd"`
 	StepsPassed          int          `json:"stepsPassed"`

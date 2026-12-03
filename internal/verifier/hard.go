@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/spec"
 )
 
@@ -18,11 +19,13 @@ const (
 	defaultURLWait      = 6 * time.Second
 )
 
-// HardOptions configures polling behavior for Hard deterministic assertions.
+// HardOptions configures polling behavior and optional Model SPI routing for Hard and Soft assertions.
 type HardOptions struct {
 	PollTimeout  time.Duration
 	PollInterval time.Duration
 	URLWait      time.Duration
+	Router       *model.RoleRouter
+	Origin       string
 }
 
 // HardVerifier evaluates deterministic Hard assertions against a driver.WebProbe at $0 LLM cost (TSD-MOD-06).
@@ -66,6 +69,14 @@ func (v *HardVerifier) EvaluateHard(ctx context.Context, a spec.Assertion) (Asse
 		return v.evalText(ctx, a, t0)
 	case "visible", "hidden":
 		return v.evalVisibility(ctx, a, t0)
+	case "enabled", "disabled":
+		return v.evalEnabled(ctx, a, t0)
+	case "checked":
+		return v.evalChecked(ctx, a, t0)
+	case "a11y_max_violations":
+		return v.evalA11yMaxViolations(ctx, a, t0)
+	case "pixel_diff_max":
+		return v.evalPixelDiffMax(ctx, a, t0)
 	case "network_status":
 		return v.evalNetworkStatus(ctx, a, t0)
 	case "console_zero_errors":
@@ -84,17 +95,9 @@ func (v *HardVerifier) EvaluateHard(ctx context.Context, a spec.Assertion) (Asse
 	}
 }
 
-// EvaluateSoft never silently passes when no Model SPI judge is attached.
-func (v *HardVerifier) EvaluateSoft(_ context.Context, a spec.Assertion, _ string) (AssertionResult, error) {
-	return AssertionResult{
-		AssertionID: a.ID,
-		Kind:        a.Kind,
-		Mode:        "soft",
-		Verdict:     VerdictNeedsReview,
-		Expected:    formatExpected(a.Expected),
-		Error:       "soft assertion requires Model SPI judge (never silent PASS)",
-		CostUSD:     0,
-	}, nil
+// EvaluateSoft evaluates explicitly flagged soft assertions via ROLE-03/ROLE-04 with fail-safe NEEDS_REVIEW gating.
+func (v *HardVerifier) EvaluateSoft(ctx context.Context, a spec.Assertion, boundedEvidence string) (AssertionResult, error) {
+	return v.evaluateSoftWithJudges(ctx, a, boundedEvidence)
 }
 
 func (v *HardVerifier) evalURLMatches(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {
@@ -266,6 +269,363 @@ func (v *HardVerifier) evalVisibility(ctx context.Context, a spec.Assertion, sta
 		res.Error = lastErr.Error()
 	}
 	return res, nil
+}
+
+func (v *HardVerifier) evalEnabled(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {
+	if a.Target == nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       fmt.Sprintf("assertion %s (%s) requires target", a.ID, a.Kind),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+	ext, ok := v.probe.(driver.ExtendedWebProbe)
+	if !ok {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       fmt.Sprintf("assertion %s (%s) requires driver.ExtendedWebProbe", a.ID, a.Kind),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, fmt.Errorf("probe does not implement ExtendedWebProbe")
+	}
+
+	wantEnabled := a.Kind == "enabled"
+	if b, ok := parseBool(a.Expected); ok {
+		if a.Kind == "enabled" {
+			wantEnabled = b
+		} else {
+			wantEnabled = !b
+		}
+	}
+
+	deadline := time.Now().Add(v.opts.PollTimeout)
+	actual := false
+	var lastErr error
+	for {
+		enabled, err := ext.ElementEnabled(ctx, *a.Target)
+		if err == nil {
+			actual = enabled
+			lastErr = nil
+			if actual == wantEnabled {
+				return AssertionResult{
+					AssertionID: a.ID,
+					Kind:        a.Kind,
+					Mode:        "hard",
+					Verdict:     VerdictPass,
+					Actual:      strconv.FormatBool(actual),
+					Expected:    strconv.FormatBool(wantEnabled),
+					DurationMS:  time.Since(started).Milliseconds(),
+				}, nil
+			}
+		} else {
+			lastErr = err
+		}
+
+		if time.Now().After(deadline) {
+			break
+		}
+		if err := sleepWithContext(ctx, v.opts.PollInterval); err != nil {
+			lastErr = err
+			break
+		}
+	}
+
+	res := AssertionResult{
+		AssertionID: a.ID,
+		Kind:        a.Kind,
+		Mode:        "hard",
+		Verdict:     VerdictFail,
+		Actual:      strconv.FormatBool(actual),
+		Expected:    strconv.FormatBool(wantEnabled),
+		DurationMS:  time.Since(started).Milliseconds(),
+	}
+	if lastErr != nil {
+		res.Error = lastErr.Error()
+	}
+	return res, nil
+}
+
+func (v *HardVerifier) evalChecked(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {
+	if a.Target == nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       fmt.Sprintf("assertion %s (%s) requires target", a.ID, a.Kind),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+	ext, ok := v.probe.(driver.ExtendedWebProbe)
+	if !ok {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       fmt.Sprintf("assertion %s (%s) requires driver.ExtendedWebProbe", a.ID, a.Kind),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, fmt.Errorf("probe does not implement ExtendedWebProbe")
+	}
+
+	wantChecked := true
+	if b, ok := parseBool(a.Expected); ok {
+		wantChecked = b
+	}
+
+	deadline := time.Now().Add(v.opts.PollTimeout)
+	actual := false
+	var lastErr error
+	for {
+		checked, err := ext.ElementChecked(ctx, *a.Target)
+		if err == nil {
+			actual = checked
+			lastErr = nil
+			if actual == wantChecked {
+				return AssertionResult{
+					AssertionID: a.ID,
+					Kind:        a.Kind,
+					Mode:        "hard",
+					Verdict:     VerdictPass,
+					Actual:      strconv.FormatBool(actual),
+					Expected:    strconv.FormatBool(wantChecked),
+					DurationMS:  time.Since(started).Milliseconds(),
+				}, nil
+			}
+		} else {
+			lastErr = err
+		}
+
+		if time.Now().After(deadline) {
+			break
+		}
+		if err := sleepWithContext(ctx, v.opts.PollInterval); err != nil {
+			lastErr = err
+			break
+		}
+	}
+
+	res := AssertionResult{
+		AssertionID: a.ID,
+		Kind:        a.Kind,
+		Mode:        "hard",
+		Verdict:     VerdictFail,
+		Actual:      strconv.FormatBool(actual),
+		Expected:    strconv.FormatBool(wantChecked),
+		DurationMS:  time.Since(started).Milliseconds(),
+	}
+	if lastErr != nil {
+		res.Error = lastErr.Error()
+	}
+	return res, nil
+}
+
+func (v *HardVerifier) evalA11yMaxViolations(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {
+	ext, ok := v.probe.(driver.ExtendedWebProbe)
+	if !ok {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       "a11y_max_violations requires driver.ExtendedWebProbe",
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, fmt.Errorf("probe does not implement ExtendedWebProbe")
+	}
+
+	maxViolations := 0
+	if a.Expected != nil {
+		parsed, ok := parseInt(a.Expected)
+		if !ok || parsed < 0 {
+			return AssertionResult{
+				AssertionID: a.ID,
+				Kind:        a.Kind,
+				Mode:        "hard",
+				Verdict:     VerdictFail,
+				Expected:    formatExpected(a.Expected),
+				Error:       fmt.Sprintf("a11y_max_violations expected non-negative integer, got %v", a.Expected),
+				DurationMS:  time.Since(started).Milliseconds(),
+			}, nil
+		}
+		maxViolations = parsed
+	}
+
+	violations, err := ext.A11yViolations(ctx)
+	if err != nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Expected:    fmt.Sprintf("<= %d", maxViolations),
+			Error:       err.Error(),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	if len(violations) <= maxViolations {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictPass,
+			Actual:      strconv.Itoa(len(violations)),
+			Expected:    fmt.Sprintf("<= %d", maxViolations),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	summaries := make([]string, 0, len(violations))
+	for _, viol := range violations {
+		part := viol.ID
+		if part == "" {
+			part = "a11y-violation"
+		}
+		if viol.Impact != "" {
+			part += "(" + viol.Impact + ")"
+		}
+		summaries = append(summaries, part)
+	}
+	return AssertionResult{
+		AssertionID: a.ID,
+		Kind:        a.Kind,
+		Mode:        "hard",
+		Verdict:     VerdictFail,
+		Actual:      strconv.Itoa(len(violations)),
+		Expected:    fmt.Sprintf("<= %d", maxViolations),
+		Error:       fmt.Sprintf("%d a11y violations exceed max %d: %s", len(violations), maxViolations, strings.Join(summaries, ", ")),
+		DurationMS:  time.Since(started).Milliseconds(),
+	}, nil
+}
+
+func (v *HardVerifier) evalPixelDiffMax(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {
+	ext, ok := v.probe.(driver.ExtendedWebProbe)
+	if !ok {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       "pixel_diff_max requires driver.ExtendedWebProbe",
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, fmt.Errorf("probe does not implement ExtendedWebProbe")
+	}
+
+	maxRatio, baselinePath, parseErr := parsePixelDiffParams(a)
+	if parseErr != nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Expected:    formatExpected(a.Expected),
+			Error:       parseErr.Error(),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	diffRes, err := ext.DiffScreenshot(ctx, baselinePath, maxRatio)
+	if err != nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Expected:    fmt.Sprintf("<= %.4f", maxRatio),
+			Error:       err.Error(),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	if diffRes.MismatchRatio <= maxRatio {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictPass,
+			Actual:      fmt.Sprintf("%.4f", diffRes.MismatchRatio),
+			Expected:    fmt.Sprintf("<= %.4f", maxRatio),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	errDetail := fmt.Sprintf("pixel mismatch ratio %.4f exceeds max %.4f (%d mismatched pixels)", diffRes.MismatchRatio, maxRatio, diffRes.MismatchedPixels)
+	if diffRes.DiffPath != "" {
+		errDetail += fmt.Sprintf(" [diff=%s]", diffRes.DiffPath)
+	}
+	return AssertionResult{
+		AssertionID: a.ID,
+		Kind:        a.Kind,
+		Mode:        "hard",
+		Verdict:     VerdictFail,
+		Actual:      fmt.Sprintf("%.4f", diffRes.MismatchRatio),
+		Expected:    fmt.Sprintf("<= %.4f", maxRatio),
+		Error:       errDetail,
+		DurationMS:  time.Since(started).Milliseconds(),
+	}, nil
+}
+
+func parsePixelDiffParams(a spec.Assertion) (float64, string, error) {
+	baselinePath := strings.TrimSpace(a.URLFilter)
+	var maxRatio float64
+	gotRatio := false
+
+	switch val := a.Expected.(type) {
+	case map[string]any:
+		for _, k := range []string{"max", "maxRatio", "threshold"} {
+			if raw, exists := val[k]; exists {
+				if parsed, ok := parseFloat(raw); ok {
+					maxRatio = parsed
+					gotRatio = true
+					break
+				}
+			}
+		}
+		for _, k := range []string{"baseline", "baselinePath"} {
+			if raw, exists := val[k]; exists {
+				if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+					baselinePath = strings.TrimSpace(s)
+					break
+				}
+			}
+		}
+	default:
+		if parsed, ok := parseFloat(val); ok {
+			maxRatio = parsed
+			gotRatio = true
+		}
+	}
+
+	if !gotRatio || maxRatio < 0 || maxRatio > 1 {
+		return 0, "", fmt.Errorf("pixel_diff_max requires expected max ratio in [0, 1], got %v", a.Expected)
+	}
+	if baselinePath == "" {
+		return 0, "", fmt.Errorf("pixel_diff_max requires baseline screenshot path (urlFilter or expected.baselinePath)")
+	}
+	return maxRatio, baselinePath, nil
+}
+
+func parseFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func (v *HardVerifier) evalNetworkStatus(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {

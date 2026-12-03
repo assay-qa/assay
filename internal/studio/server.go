@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/evidence"
+	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/heal"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
@@ -36,17 +37,19 @@ type RunnerFactory func(cfg RunConfig) (runner.Runner, error)
 
 // Config configures the ADR-011 authenticated loopback Authoring Studio gateway.
 type Config struct {
-	Port             int
-	WorkDir          string
-	EvidenceDir      string
-	EnvName          string
-	BaseURL          string
-	UpstreamWSURL    string
-	RunnerFactory    RunnerFactory
-	TriageRouter     *model.RoleRouter
-	HealRouter       *model.RoleRouter
-	SnapshotProvider SnapshotProvider
-	StaticFS         iofs.FS
+	Port                   int
+	WorkDir                string
+	EvidenceDir            string
+	EnvName                string
+	BaseURL                string
+	UpstreamWSURL          string
+	RunnerFactory          RunnerFactory
+	TriageRouter           *model.RoleRouter
+	HealRouter             *model.RoleRouter
+	GenerateRouter         *model.RoleRouter
+	GenerateSnapshotSource generate.SnapshotSource
+	SnapshotProvider       SnapshotProvider
+	StaticFS               iofs.FS
 }
 
 // RunRecord stores execution results, manifest metadata, and optional triage results for `/api/v1/runs`.

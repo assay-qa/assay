@@ -1,4 +1,12 @@
-import type { ApprovalItem, ApproverRole, RunRecord, Step, TriageOutcome } from '../types/assay';
+import type {
+  ApprovalItem,
+  ApproverRole,
+  GenerateRequest,
+  GenerateResponse,
+  RunRecord,
+  Step,
+  TriageOutcome,
+} from '../types/assay';
 
 export class APIError extends Error {
   status: number;
@@ -141,4 +149,11 @@ export async function setRecordingState(recording: boolean): Promise<{ recording
 
 export async function clearRecorderSteps(): Promise<{ cleared: boolean }> {
   return apiFetch('/api/v1/recorder/steps', { method: 'DELETE' });
+}
+
+export async function generateSpec(params: GenerateRequest): Promise<GenerateResponse> {
+  return apiFetch('/api/v1/generate', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
 }

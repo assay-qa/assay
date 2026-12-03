@@ -290,3 +290,64 @@ export interface ApprovalItem {
   bundleDir?: string;
   draft: HealDraft;
 }
+
+export interface ACItem {
+  id: string;
+  text: string;
+}
+
+export interface OutlineStep {
+  intent: string;
+  action: string;
+  targetHint?: string;
+  inputValue?: string;
+  assertions?: Assertion[];
+}
+
+export interface TestOutline {
+  title: string;
+  acRefs: string[];
+  steps: OutlineStep[];
+}
+
+export interface StepCompilationMeta {
+  stepId: string;
+  source: string;
+  confidence: number;
+  requiresHeaded: boolean;
+  warning?: string;
+}
+
+export interface GenerateRequest {
+  acText?: string;
+  storyId?: string;
+  prDiff?: string;
+  sourceKind?: string;
+  url?: string;
+  driver?: DriverType;
+  specId?: string;
+  title?: string;
+  selectedAcIds?: string[];
+  outlines?: TestOutline[];
+  draftOnly?: boolean;
+  savePath?: string;
+}
+
+export interface GenerateResponse {
+  acs: ACItem[];
+  outlines: TestOutline[];
+  spec?: TestSpec;
+  specJson?: string;
+  suggestedPath?: string;
+  plannerSource: string;
+  compilerSource?: string;
+  stepMeta?: StepCompilationMeta[];
+  provider?: string;
+  model?: string;
+  tokensIn?: number;
+  tokensOut?: number;
+  costUsd: number;
+  warnings?: string[];
+  saved?: boolean;
+  savedPath?: string;
+}

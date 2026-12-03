@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/evidence"
+	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
 	"github.com/assay-qa/assay/internal/triage"
@@ -46,6 +49,8 @@ func (s *Server) routeAuthenticatedAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSpecsGet(w, r)
 	case path == "/api/v1/specs" && r.Method == http.MethodPut:
 		s.handleSpecsPut(w, r)
+	case path == "/api/v1/generate" && r.Method == http.MethodPost:
+		s.handleGenerate(w, r)
 	default:
 		writeJSONError(w, http.StatusNotFound, "ASY-STUDIO-NOT_FOUND", "unknown Studio API route")
 	}
@@ -581,6 +586,115 @@ func (s *Server) handleSpecsPut(w http.ResponseWriter, r *http.Request) {
 		"path":  body.Path,
 		"id":    parsed.ID,
 	})
+}
+
+type tapSnapshotAdapter struct {
+	prov SnapshotProvider
+}
+
+func (a tapSnapshotAdapter) CaptureSnapshot(ctx context.Context, _ string) (string, []generate.SnapshotNode, error) {
+	axNodes, err := a.prov.InteractiveSnapshot(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	out := make([]generate.SnapshotNode, 0, len(axNodes))
+	for _, n := range axNodes {
+		out = append(out, generate.SnapshotNode{
+			Ref:         n.Ref,
+			Role:        n.Role,
+			Name:        n.Name,
+			TestID:      n.TestID,
+			Label:       n.Label,
+			Placeholder: n.Placeholder,
+			CSS:         n.CSS,
+			Hint:        n.Hint,
+			IsSecret:    n.IsSecret,
+		})
+	}
+	return "", out, nil
+}
+
+func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		generate.Request
+		SavePath string `json:"savePath,omitempty"`
+	}
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", err.Error())
+		return
+	}
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", "invalid generate request JSON")
+		return
+	}
+
+	savePath := strings.TrimSpace(body.SavePath)
+	var absSavePath string
+	if savePath != "" && !body.DraftOnly {
+		resolved, ok := s.resolveSafeWorkPath(savePath)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "ASY-STUDIO-PATH", "savePath escapes workspace directory")
+			return
+		}
+		absSavePath = resolved
+	}
+
+	if strings.TrimSpace(body.URL) == "" {
+		body.URL = s.cfg.BaseURL
+	}
+
+	var snapSource generate.SnapshotSource
+	if len(body.SnapshotNodes) == 0 && strings.TrimSpace(body.RawSnapshot) == "" {
+		if s.cfg.GenerateSnapshotSource != nil {
+			snapSource = s.cfg.GenerateSnapshotSource
+		} else if s.cfg.SnapshotProvider != nil {
+			snapSource = tapSnapshotAdapter{prov: s.cfg.SnapshotProvider}
+		}
+	}
+
+	gen := generate.NewGenerator(s.cfg.GenerateRouter, snapSource)
+	res, genErr := gen.Generate(r.Context(), body.Request)
+	if genErr != nil {
+		var gErr *generate.Error
+		if errors.As(genErr, &gErr) {
+			status := http.StatusUnprocessableEntity
+			if gErr.Code == generate.ErrCodeEmptyInput {
+				status = http.StatusBadRequest
+			}
+			writeJSONError(w, status, gErr.Code, gErr.Message)
+			return
+		}
+		var capErr *model.CostCapError
+		if errors.As(genErr, &capErr) {
+			writeJSONError(w, http.StatusTooManyRequests, model.ErrCodeCostCap, capErr.Message)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "ASY-GEN-ERR", genErr.Error())
+		return
+	}
+
+	type generateHTTPResponse struct {
+		generate.Result
+		Saved     bool   `json:"saved,omitempty"`
+		SavedPath string `json:"savedPath,omitempty"`
+	}
+	resp := generateHTTPResponse{Result: res}
+
+	if absSavePath != "" && !body.DraftOnly && res.Spec != nil {
+		if err := os.MkdirAll(filepath.Dir(absSavePath), 0o755); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ASY-STUDIO-IO", err.Error())
+			return
+		}
+		if err := os.WriteFile(absSavePath, []byte(res.SpecJSON), 0o644); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ASY-STUDIO-IO", err.Error())
+			return
+		}
+		resp.Saved = true
+		resp.SavedPath = savePath
+	}
+
+	writeJSONResponse(w, http.StatusOK, resp)
 }
 
 func (s *Server) resolveSafeWorkPath(p string) (string, bool) {

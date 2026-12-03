@@ -15,10 +15,11 @@ import { STARTER_SPEC } from './lib/defaults';
 import { StudioWSClient } from './lib/wsClient';
 import type { ApprovalItem, ApproverRole, RunRecord, TestSpec } from './types/assay';
 import { WorkspaceView } from './components/WorkspaceView';
+import { GenerateWizardView } from './components/GenerateWizardView';
 import { EvidenceTriageView } from './components/EvidenceTriageView';
 import { HealDiffModal } from './components/HealDiffModal';
 
-type ScreenTab = 'workspace' | 'triage' | 'approvals';
+type ScreenTab = 'workspace' | 'generate' | 'triage' | 'approvals';
 
 export function App() {
   const [screen, setScreen] = useState<ScreenTab>('workspace');
@@ -258,6 +259,13 @@ export function App() {
             </button>
             <button
               type="button"
+              aria-pressed={screen === 'generate'}
+              onClick={() => setScreen('generate')}
+            >
+              Generate (AC)
+            </button>
+            <button
+              type="button"
               aria-pressed={screen === 'triage'}
               onClick={() => setScreen('triage')}
             >
@@ -318,6 +326,18 @@ export function App() {
             onToggleWS={() => void handleToggleWS()}
             onToggleRecord={() => void handleToggleRecord()}
             onViewportInput={handleViewportInput}
+          />
+        )}
+
+        {screen === 'generate' && (
+          <GenerateWizardView
+            onOpenCompiledSpec={(nextPath, nextSpec, noticeText) => {
+              setSpecPath(nextPath);
+              setSpec(nextSpec);
+              setSpecsList((prev) => (prev.includes(nextPath) ? prev : [nextPath, ...prev]));
+              setNotice({ kind: 'success', text: noticeText });
+              setScreen('workspace');
+            }}
           />
         )}
 

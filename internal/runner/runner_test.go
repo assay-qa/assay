@@ -327,3 +327,115 @@ func TestRunnerRecordsEvidenceLifecycle(t *testing.T) {
 		t.Fatalf("unexpected evidence lifecycle: res=%+v rec=%+v", res, rec)
 	}
 }
+
+func TestRunnerSoftVerificationAndStrictSoftMode(t *testing.T) {
+	specSoft := baseSpec([]spec.Step{
+		{
+			ID: "s1", Order: 1, Intent: "Verify checkout card", DriverTarget: "web", Action: "click",
+			Assertions: []spec.Assertion{
+				{ID: "soft_1", Mode: "soft", Kind: "semantic_match", Expected: "Summary card matches cart"},
+			},
+		},
+	})
+
+	drv := &mockDriver{
+		execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+			return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+		},
+	}
+
+	t.Run("needs_review_non_strict_records_StateNeedsReview_and_forwards_snapshot", func(t *testing.T) {
+		var seenEvidence string
+		ver := &mockVerifier{}
+		ver.softFn = func(a spec.Assertion) verifier.AssertionResult {
+			return verifier.AssertionResult{
+				AssertionID: a.ID,
+				Kind:        a.Kind,
+				Mode:        "soft",
+				Verdict:     verifier.VerdictNeedsReview,
+				JudgeRole:   "ROLE-04",
+				Error:       "confidence 0.72 below threshold 0.80",
+			}
+		}
+		captureVer := &capturingSoftVerifier{
+			inner:    ver,
+			onSoftEv: func(ev string) { seenEvidence = ev },
+		}
+
+		r := NewDeterministicRunner(drv, captureVer, Options{RetryBackoff: time.Millisecond, StrictSoft: false})
+		res, err := r.Execute(context.Background(), specSoft)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if res.Passed || res.FinalState != StateNeedsReview || !res.NeedsReview {
+			t.Fatalf("expected StateNeedsReview (Passed=false, NeedsReview=true), got %+v", res)
+		}
+		if seenEvidence != "snap-ok" {
+			t.Fatalf("expected bounded snapshot forwarded to EvaluateSoft, got %q", seenEvidence)
+		}
+	})
+
+	t.Run("needs_review_strict_soft_fails_step_with_FAIL_RECORD", func(t *testing.T) {
+		ver := &mockVerifier{
+			softFn: func(a spec.Assertion) verifier.AssertionResult {
+				return verifier.AssertionResult{
+					AssertionID: a.ID,
+					Kind:        a.Kind,
+					Mode:        "soft",
+					Verdict:     verifier.VerdictNeedsReview,
+					JudgeRole:   "ROLE-04",
+					Error:       "confidence 0.72 below threshold 0.80",
+				}
+			},
+		}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond, StrictSoft: true})
+		res, err := r.Execute(context.Background(), specSoft)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if res.Passed || res.FinalState != StateFailRecord || res.ErrorCode != "ASY-ASSERT-SOFT" {
+			t.Fatalf("expected FAIL_RECORD ASY-ASSERT-SOFT under StrictSoft, got %+v", res)
+		}
+	})
+
+	t.Run("ai_judged_passes_run_and_marks_AIAssisted", func(t *testing.T) {
+		conf := 0.93
+		ver := &mockVerifier{
+			softFn: func(a spec.Assertion) verifier.AssertionResult {
+				return verifier.AssertionResult{
+					AssertionID: a.ID,
+					Kind:        a.Kind,
+					Mode:        "soft",
+					Verdict:     verifier.VerdictAIJudged,
+					Confidence:  &conf,
+					JudgeRole:   "ROLE-04",
+					CostUSD:     0.0005,
+				}
+			},
+		}
+		r := NewDeterministicRunner(drv, ver, Options{RetryBackoff: time.Millisecond, StrictSoft: true})
+		res, err := r.Execute(context.Background(), specSoft)
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if !res.Passed || res.FinalState != StatePassRecord || !res.AIAssisted || res.LLMCalls != 1 || res.LLMCostUSD <= 0 {
+			t.Fatalf("expected AI-assisted pass, got %+v", res)
+		}
+	})
+}
+
+type capturingSoftVerifier struct {
+	inner    verifier.Verifier
+	onSoftEv func(string)
+}
+
+func (c *capturingSoftVerifier) EvaluateHard(ctx context.Context, a spec.Assertion) (verifier.AssertionResult, error) {
+	return c.inner.EvaluateHard(ctx, a)
+}
+
+func (c *capturingSoftVerifier) EvaluateSoft(ctx context.Context, a spec.Assertion, boundedEvidence string) (verifier.AssertionResult, error) {
+	if c.onSoftEv != nil {
+		c.onSoftEv(boundedEvidence)
+	}
+	return c.inner.EvaluateSoft(ctx, a, boundedEvidence)
+}

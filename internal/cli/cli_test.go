@@ -657,3 +657,67 @@ type runnerFunc func(ctx context.Context, sp *spec.TestSpec) (runner.RunResult, 
 func (f runnerFunc) Execute(ctx context.Context, sp *spec.TestSpec) (runner.RunResult, error) {
 	return f(ctx, sp)
 }
+
+func TestRunStrictSoftFlag(t *testing.T) {
+	specPath := filepath.Join("..", "..", "examples", "web-checkout-promo.assay.json")
+
+	makeDeps := func() Dependencies {
+		return Dependencies{
+			RunnerFactory: func(cfg RunConfig) (runner.Runner, error) {
+				return runnerFunc(func(_ context.Context, sp *spec.TestSpec) (runner.RunResult, error) {
+					if cfg.StrictSoft {
+						return runner.RunResult{
+							RunID:       "run_strict_fail",
+							TestID:      sp.ID,
+							FinalState:  runner.StateFailRecord,
+							Passed:      false,
+							NeedsReview: true,
+							ErrorCode:   "ASY-ASSERT-SOFT",
+							Error:       "soft assertion returned NEEDS_REVIEW",
+							StepsTotal:  len(sp.Steps),
+						}, nil
+					}
+					return runner.RunResult{
+						RunID:       "run_soft_review",
+						TestID:      sp.ID,
+						FinalState:  runner.StateNeedsReview,
+						Passed:      false,
+						NeedsReview: true,
+						ErrorCode:   "ASY-ASSERT-SOFT",
+						Error:       "soft assertion returned NEEDS_REVIEW",
+						StepsTotal:  len(sp.Steps),
+					}, nil
+				}), nil
+			},
+		}
+	}
+
+	// Default mode (without --strict-soft): NEEDS_REVIEW exits 0 while clearly reporting needsReviewSpecs=1 & allPassed=false.
+	var out, errBuf bytes.Buffer
+	code := ExecuteWithDeps([]string{"run", "--json", specPath}, &out, &errBuf, makeDeps())
+	if code != ExitOK {
+		t.Fatalf("expected exit 0 without --strict-soft, got %d (stderr=%s)", code, errBuf.String())
+	}
+	var rep RunReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal RunReport: %v", err)
+	}
+	if rep.AllPassed || rep.NeedsReviewSpecs != 1 || rep.FailedSpecs != 0 {
+		t.Fatalf("expected AllPassed=false NeedsReviewSpecs=1 FailedSpecs=0, got %+v", rep)
+	}
+
+	// Strict mode (--strict-soft): fails CI with ExitTestFail (1).
+	out.Reset()
+	errBuf.Reset()
+	code = ExecuteWithDeps([]string{"run", "--strict-soft", "--json", specPath}, &out, &errBuf, makeDeps())
+	if code != ExitTestFail {
+		t.Fatalf("expected exit %d with --strict-soft, got %d (stderr=%s)", ExitTestFail, code, errBuf.String())
+	}
+	var strictRep RunReport
+	if err := json.Unmarshal(out.Bytes(), &strictRep); err != nil {
+		t.Fatalf("unmarshal strict RunReport: %v", err)
+	}
+	if strictRep.AllPassed || strictRep.FailedSpecs != 1 {
+		t.Fatalf("expected AllPassed=false FailedSpecs=1, got %+v", strictRep)
+	}
+}

@@ -27,14 +27,16 @@ const SafeParallelCap = 4
 
 // RunConfig carries per-spec runtime options passed to RunnerFactory.
 type RunConfig struct {
-	BaseURL       string
-	Headed        bool
-	Timeout       time.Duration
-	SessionID     string
-	SpecFile      string
-	SkipSoft      bool
-	EvidenceDir   string
-	BrowserBinary string
+	BaseURL        string
+	Headed         bool
+	Timeout        time.Duration
+	SessionID      string
+	SpecFile       string
+	SkipSoft       bool
+	StrictSoft     bool
+	EvidenceDir    string
+	BrowserBinary  string
+	VerifierRouter *model.RoleRouter
 }
 
 // RunReport aggregates deterministic execution results across one or more specs.
@@ -43,6 +45,7 @@ type RunReport struct {
 	TotalSpecs             int                             `json:"totalSpecs"`
 	PassedSpecs            int                             `json:"passedSpecs"`
 	FailedSpecs            int                             `json:"failedSpecs"`
+	NeedsReviewSpecs       int                             `json:"needsReviewSpecs,omitempty"`
 	AbortedSpecs           int                             `json:"abortedSpecs"`
 	QuarantinedFailedSpecs int                             `json:"quarantinedFailedSpecs,omitempty"`
 	QuarantinedTests       []string                        `json:"quarantinedTests,omitempty"`
@@ -64,6 +67,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	timeoutMS := fs.Int("timeout", 25000, "Default per-step timeout in milliseconds")
 	session := fs.String("session", "", "Session ID prefix for browser isolation")
 	skipSoft := fs.Bool("skip-soft", false, "Skip soft assertions during deterministic replay")
+	strictSoft := fs.Bool("strict-soft", false, "Fail run with exit code 1 when any soft assertion resolves to NEEDS_REVIEW")
 	evidenceDir := fs.String("evidence-dir", "", "Directory to write scrubbed Evidence Bundles (default disabled when empty)")
 	parallel := fs.Int("parallel", 1, "Maximum concurrent spec executions in isolated browser sessions (UNV-02 safe CI cap: 4)")
 	junitPath := fs.String("junit", "", "Write JUnit XML report to path")
@@ -85,7 +89,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -181,6 +185,20 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		stepTimeout = 25 * time.Second
 	}
 
+	var sharedRouter *model.RoleRouter
+	if strings.TrimSpace(*configPath) != "" && (deps.VerifierRouter == nil || deps.TriageRouter == nil || deps.HealRouter == nil) {
+		built, bErr := buildRouterFromConfigPath(*configPath)
+		if bErr != nil {
+			fmt.Fprintf(stderr, "run: %v\n", bErr)
+			return ExitConfigOrInfra
+		}
+		sharedRouter = built
+	}
+	verifierRouter := deps.VerifierRouter
+	if verifierRouter == nil {
+		verifierRouter = sharedRouter
+	}
+
 	runStamp := started.UnixNano()
 	trimmedBaseURL := strings.TrimSpace(*baseURL)
 	trimmedEvidenceDir := strings.TrimSpace(*evidenceDir)
@@ -190,14 +208,16 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		item := loaded[idx]
 		sid := buildSessionIDWithStamp(*session, runStamp, idx, len(loaded))
 		cfg := RunConfig{
-			BaseURL:       trimmedBaseURL,
-			Headed:        *headed,
-			Timeout:       stepTimeout,
-			SessionID:     sid,
-			SpecFile:      item.path,
-			SkipSoft:      *skipSoft,
-			EvidenceDir:   trimmedEvidenceDir,
-			BrowserBinary: browserBin,
+			BaseURL:        trimmedBaseURL,
+			Headed:         *headed,
+			Timeout:        stepTimeout,
+			SessionID:      sid,
+			SpecFile:       item.path,
+			SkipSoft:       *skipSoft,
+			StrictSoft:     *strictSoft,
+			EvidenceDir:    trimmedEvidenceDir,
+			BrowserBinary:  browserBin,
+			VerifierRouter: verifierRouter,
 		}
 		r, rErr := factory(cfg)
 		if rErr != nil {
@@ -312,9 +332,18 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			report.PassedSpecs++
 		} else {
 			report.AllPassed = false
-			if res.FinalState == runner.StateAborted {
+			switch res.FinalState {
+			case runner.StateAborted:
 				report.AbortedSpecs++
-			} else {
+			case runner.StateNeedsReview:
+				if *strictSoft {
+					report.FailedSpecs++
+				} else {
+					report.NeedsReviewSpecs++
+					w := fmt.Sprintf("warning: %s returned NEEDS_REVIEW (re-run with --strict-soft to fail CI)", res.TestID)
+					report.Warnings = append(report.Warnings, w)
+				}
+			default:
 				report.FailedSpecs++
 				if isQuarantined {
 					report.QuarantinedFailedSpecs++
@@ -333,19 +362,10 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 
 	var (
-		triager      *triage.Triager
-		healer       *heal.Healer
-		sharedRouter *model.RoleRouter
+		triager *triage.Triager
+		healer  *heal.Healer
 	)
 	if *triageOnFail || *healDraft {
-		if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil) {
-			built, bErr := buildRouterFromConfigPath(*configPath)
-			if bErr != nil {
-				fmt.Fprintf(stderr, "run: %v\n", bErr)
-				return ExitConfigOrInfra
-			}
-			sharedRouter = built
-		}
 		triageRouter := deps.TriageRouter
 		if triageRouter == nil {
 			triageRouter = sharedRouter
@@ -494,13 +514,17 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			status := "PASS"
 			outW := stdout
 			if !res.Passed {
-				status = "FAIL"
-				if res.FinalState == runner.StateAborted {
+				switch res.FinalState {
+				case runner.StateAborted:
 					status = "ABORT"
+				case runner.StateNeedsReview:
+					status = "REVIEW"
+				default:
+					status = "FAIL"
 				}
 				outW = stderr
 			}
-			fmt.Fprintf(outW, "%-5s %s (%s) steps=%d/%d llm=%d cost=$%.4f (%dms)\n",
+			fmt.Fprintf(outW, "%-6s %s (%s) steps=%d/%d llm=%d cost=$%.4f (%dms)\n",
 				status, res.TestID, res.SpecFile, res.StepsPassed, res.StepsTotal, res.LLMCalls, res.LLMCostUSD, res.DurationMS)
 			if res.Error != "" {
 				fmt.Fprintf(outW, "      [%s] %s\n", res.ErrorCode, res.Error)
@@ -523,8 +547,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	if report.AbortedSpecs > 0 {
 		return ExitConfigOrInfra
 	}
-	if !report.AllPassed {
-		if *allowQuarantinedPass && report.FailedSpecs > 0 && report.FailedSpecs == report.QuarantinedFailedSpecs {
+	if report.FailedSpecs > 0 {
+		if *allowQuarantinedPass && report.FailedSpecs == report.QuarantinedFailedSpecs {
 			return ExitQuarantinedOnly
 		}
 		return ExitTestFail
@@ -538,13 +562,17 @@ func defaultBrowserRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 		driver.WithHeaded(cfg.Headed),
 		driver.WithDefaultTimeout(cfg.Timeout),
 	)
-	ver := verifier.NewHardVerifier(drv, verifier.HardOptions{})
+	ver := verifier.NewHardVerifier(drv, verifier.HardOptions{
+		Router: cfg.VerifierRouter,
+		Origin: cfg.BaseURL,
+	})
 	r := runner.NewDeterministicRunner(drv, ver, runner.Options{
 		SessionID:      cfg.SessionID,
 		SpecFile:       cfg.SpecFile,
 		BaseURL:        cfg.BaseURL,
 		Headed:         cfg.Headed,
 		SkipSoft:       cfg.SkipSoft,
+		StrictSoft:     cfg.StrictSoft,
 		EvidenceDir:    cfg.EvidenceDir,
 		DefaultTimeout: cfg.Timeout,
 	})

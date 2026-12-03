@@ -37,6 +37,7 @@ type Options struct {
 	BaseURL          string
 	Headed           bool
 	SkipSoft         bool
+	StrictSoft       bool
 	EvidenceDir      string
 	EvidenceRecorder EvidenceRecorder
 	DefaultTimeout   time.Duration
@@ -190,19 +191,26 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 	}
 
 	consecutiveTimeouts := 0
+	anyNeedsReview := false
+	firstReviewError := ""
 	for _, step := range s.Steps {
 		if rec != nil {
 			rec.BeforeStep(ctx, step)
 		}
 		stepRes, nextState, err := r.executeOneStep(ctx, s, step, maxRetries, &consecutiveTimeouts)
 		if rec != nil {
-			rec.AfterStep(ctx, step, stepRes.Passed && err == nil)
+			rec.AfterStep(ctx, step, stepRes.Passed && !stepRes.NeedsReview && err == nil)
 		}
 		out.Steps = append(out.Steps, stepRes)
 		for _, aRes := range stepRes.Assertions {
-			if aRes.Mode == "soft" && (aRes.CostUSD > 0 || aRes.Verdict == verifier.VerdictAIJudged) {
-				out.LLMCalls++
-				out.LLMCostUSD += aRes.CostUSD
+			if aRes.Mode == "soft" {
+				if aRes.Verdict == verifier.VerdictAIJudged {
+					out.AIAssisted = true
+				}
+				if aRes.CostUSD > 0 || aRes.Verdict == verifier.VerdictAIJudged || aRes.JudgeRole != "" {
+					out.LLMCalls++
+					out.LLMCostUSD += aRes.CostUSD
+				}
 			}
 		}
 
@@ -215,6 +223,14 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 			out.Error = err.Error()
 			out.DurationMS = time.Since(started).Milliseconds()
 			return out, nil
+		}
+
+		if nextState == StateNeedsReview && !r.opts.StrictSoft {
+			anyNeedsReview = true
+			if firstReviewError == "" {
+				firstReviewError = stepRes.Error
+			}
+			continue
 		}
 
 		if !stepRes.Passed {
@@ -230,6 +246,20 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		}
 
 		out.StepsPassed++
+	}
+
+	if anyNeedsReview {
+		out.FinalState = StateNeedsReview
+		out.Passed = false
+		out.NeedsReview = true
+		out.ErrorCode = "ASY-ASSERT-SOFT"
+		if firstReviewError != "" {
+			out.Error = firstReviewError
+		} else {
+			out.Error = "one or more soft assertions returned NEEDS_REVIEW"
+		}
+		out.DurationMS = time.Since(started).Milliseconds()
+		return out, nil
 	}
 
 	out.FinalState = StatePassRecord
@@ -393,8 +423,12 @@ func (r *DeterministicRunner) executeOneStep(
 
 	if len(softAssertions) > 0 && !r.opts.SkipSoft {
 		stepRes.State = StateJudgeSoft
+		boundedSnap, _ := r.driver.Snapshot(ctx)
+		stepNeedsReview := false
+		firstReviewErr := ""
+
 		for _, sa := range softAssertions {
-			aRes, evalErr := r.verifier.EvaluateSoft(ctx, sa, "")
+			aRes, evalErr := r.verifier.EvaluateSoft(ctx, sa, boundedSnap)
 			stepRes.Assertions = append(stepRes.Assertions, aRes)
 			if evalErr != nil {
 				stepRes.State = StateFailRecord
@@ -403,7 +437,28 @@ func (r *DeterministicRunner) executeOneStep(
 				stepRes.DurationMS = time.Since(t0).Milliseconds()
 				return stepRes, StateFailRecord, nil
 			}
-			if aRes.Verdict != verifier.VerdictPass && aRes.Verdict != verifier.VerdictAIJudged {
+
+			switch aRes.Verdict {
+			case verifier.VerdictPass, verifier.VerdictAIJudged:
+				continue
+			case verifier.VerdictNeedsReview:
+				msg := aRes.Error
+				if msg == "" {
+					msg = fmt.Sprintf("soft assertion %s returned NEEDS_REVIEW", sa.ID)
+				}
+				if r.opts.StrictSoft {
+					stepRes.NeedsReview = true
+					stepRes.State = StateFailRecord
+					stepRes.ErrorCode = "ASY-ASSERT-SOFT"
+					stepRes.Error = msg
+					stepRes.DurationMS = time.Since(t0).Milliseconds()
+					return stepRes, StateFailRecord, nil
+				}
+				stepNeedsReview = true
+				if firstReviewErr == "" {
+					firstReviewErr = msg
+				}
+			default:
 				stepRes.State = StateFailRecord
 				stepRes.ErrorCode = "ASY-ASSERT-SOFT"
 				if aRes.Error != "" {
@@ -414,6 +469,15 @@ func (r *DeterministicRunner) executeOneStep(
 				stepRes.DurationMS = time.Since(t0).Milliseconds()
 				return stepRes, StateFailRecord, nil
 			}
+		}
+
+		if stepNeedsReview {
+			stepRes.NeedsReview = true
+			stepRes.State = StateNeedsReview
+			stepRes.ErrorCode = "ASY-ASSERT-SOFT"
+			stepRes.Error = firstReviewErr
+			stepRes.DurationMS = time.Since(t0).Milliseconds()
+			return stepRes, StateNeedsReview, nil
 		}
 	}
 

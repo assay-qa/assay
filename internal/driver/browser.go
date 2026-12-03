@@ -687,6 +687,149 @@ func (b *BrowserDriver) ElementVisible(ctx context.Context, target spec.Target) 
 	return vis, nil
 }
 
+// ElementEnabled resolves target through the ADR-004 locator chain and checks enabled state.
+func (b *BrowserDriver) ElementEnabled(ctx context.Context, target spec.Target) (bool, error) {
+	b.mu.RLock()
+	probeTimeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	sel, err := b.resolveProbeSelector(ctx, target, probeTimeout)
+	if err != nil {
+		return false, err
+	}
+	res, out, err := b.runCLI(ctx, []string{"is", "enabled", sel}, probeTimeout, nil)
+	if err != nil {
+		return false, err
+	}
+	if !res.ok(out) {
+		return false, fmt.Errorf("is enabled %s failed: %s", sel, res.errorMessage(out))
+	}
+	enabled, _ := res.Data["enabled"].(bool)
+	return enabled, nil
+}
+
+// ElementChecked resolves target through the ADR-004 locator chain and checks checkbox/radio checked state.
+func (b *BrowserDriver) ElementChecked(ctx context.Context, target spec.Target) (bool, error) {
+	b.mu.RLock()
+	probeTimeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	sel, err := b.resolveProbeSelector(ctx, target, probeTimeout)
+	if err != nil {
+		return false, err
+	}
+	res, out, err := b.runCLI(ctx, []string{"is", "checked", sel}, probeTimeout, nil)
+	if err != nil {
+		return false, err
+	}
+	if !res.ok(out) {
+		return false, fmt.Errorf("is checked %s failed: %s", sel, res.errorMessage(out))
+	}
+	checked, _ := res.Data["checked"].(bool)
+	return checked, nil
+}
+
+// A11yViolations runs `agent-browser a11y` on the current page and normalizes violations.
+func (b *BrowserDriver) A11yViolations(ctx context.Context) ([]A11yViolation, error) {
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	res, out, err := b.runCLI(ctx, []string{"a11y"}, timeout, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !res.ok(out) {
+		return nil, fmt.Errorf("a11y check failed: %s", res.errorMessage(out))
+	}
+
+	rawViolations, ok := res.Data["violations"].([]any)
+	if ok {
+		violations := make([]A11yViolation, 0, len(rawViolations))
+		for _, item := range rawViolations {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			v := A11yViolation{
+				ID:          stringFromData(m, "id"),
+				Impact:      stringFromData(m, "impact"),
+				Description: stringFromData(m, "description"),
+				Help:        stringFromData(m, "help"),
+			}
+			if nodesArr, ok := m["nodes"].([]any); ok {
+				v.Nodes = len(nodesArr)
+			} else {
+				v.Nodes = intFromData(m, "nodes")
+			}
+			violations = append(violations, v)
+		}
+		return violations, nil
+	}
+
+	if count := intFromData(res.Data, "count"); count > 0 {
+		violations := make([]A11yViolation, count)
+		for i := range violations {
+			violations[i] = A11yViolation{ID: fmt.Sprintf("a11y_%d", i+1)}
+		}
+		return violations, nil
+	}
+	return nil, nil
+}
+
+// DiffScreenshot runs `agent-browser diff screenshot --baseline` and returns normalized pixel mismatch metrics.
+func (b *BrowserDriver) DiffScreenshot(ctx context.Context, baselinePath string, threshold float64) (PixelDiffResult, error) {
+	cleanBase := strings.TrimSpace(baselinePath)
+	if cleanBase == "" {
+		return PixelDiffResult{}, fmt.Errorf("baselinePath is required for pixel_diff_max")
+	}
+
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	args := []string{"diff", "screenshot", "--baseline", cleanBase}
+	if threshold > 0 {
+		args = append(args, "--threshold", strconv.FormatFloat(threshold, 'f', -1, 64))
+	}
+
+	res, out, err := b.runCLI(ctx, args, timeout, nil)
+	if err != nil {
+		return PixelDiffResult{}, err
+	}
+	if !res.ok(out) {
+		return PixelDiffResult{}, fmt.Errorf("diff screenshot failed: %s", res.errorMessage(out))
+	}
+
+	ratio, ok := floatFromData(res.Data, "mismatchRatio")
+	if !ok {
+		ratio, ok = floatFromData(res.Data, "diffRatio")
+	}
+	if !ok {
+		if pct, pctOK := floatFromData(res.Data, "mismatchPercentage"); pctOK {
+			ratio = pct / 100.0
+		}
+	}
+
+	pixels := intFromData(res.Data, "mismatchedPixels")
+	if pixels == 0 {
+		pixels = intFromData(res.Data, "diffPixels")
+	}
+
+	diffPath := stringFromData(res.Data, "diffPath")
+	if diffPath == "" {
+		diffPath = stringFromData(res.Data, "path")
+	}
+
+	return PixelDiffResult{
+		MismatchRatio:    ratio,
+		MismatchedPixels: pixels,
+		DiffPath:         diffPath,
+		BaselinePath:     cleanBase,
+		CurrentPath:      stringFromData(res.Data, "currentPath"),
+	}, nil
+}
+
 func (b *BrowserDriver) resolveProbeSelector(ctx context.Context, target spec.Target, probeTimeout time.Duration) (string, error) {
 	chain := LocatorChain(target)
 	var snapRefs []SnapshotRef
@@ -948,5 +1091,33 @@ func intFromData(data map[string]any, key string) int {
 		return int(n)
 	default:
 		return 0
+	}
+}
+
+func stringFromData(data map[string]any, key string) string {
+	if data == nil {
+		return ""
+	}
+	s, _ := data[key].(string)
+	return strings.TrimSpace(s)
+}
+
+func floatFromData(data map[string]any, key string) (float64, bool) {
+	if data == nil {
+		return 0, false
+	}
+	v, ok := data[key]
+	if !ok {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
 	}
 }

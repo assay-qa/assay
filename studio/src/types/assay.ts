@@ -1,0 +1,292 @@
+export type DriverType = 'web' | 'desktop' | 'hybrid-electron';
+export type DriverTarget = 'web' | 'desktop';
+export type AssertionMode = 'hard' | 'soft';
+export type LocatorStrategy =
+  | 'testid'
+  | 'role'
+  | 'label'
+  | 'placeholder'
+  | 'native_id'
+  | 'desktop_role_name'
+  | 'hint'
+  | 'css'
+  | 'xpath'
+  | 'text';
+
+export interface Locator {
+  by: LocatorStrategy;
+  value?: string;
+  role?: string;
+  name?: string;
+  exact?: boolean;
+}
+
+export interface Target {
+  primary: Locator;
+  fallbacks?: Locator[];
+}
+
+export interface StepInput {
+  url?: string;
+  value?: string;
+  secretRef?: string;
+  isSecret?: boolean;
+  profile?: string;
+  app?: string;
+  waitTreeMs?: number;
+}
+
+export interface Assertion {
+  id: string;
+  mode: AssertionMode;
+  kind: string;
+  target?: Target;
+  urlFilter?: string;
+  method?: string;
+  expected?: unknown;
+  acClauseId?: string;
+  confidenceThreshold?: number;
+}
+
+export interface Step {
+  id: string;
+  order: number;
+  intent: string;
+  driverTarget: DriverTarget;
+  action: string;
+  surface?: string;
+  target?: Target;
+  input?: StepInput;
+  requiresHeaded?: boolean;
+  timeoutMs?: number;
+  assertions?: Assertion[];
+}
+
+export interface NetworkMock {
+  urlPattern: string;
+  mode: 'abort' | 'fulfill';
+  resourceTypes?: string[];
+  status?: number;
+  allowOrigin?: string;
+  body?: unknown;
+}
+
+export interface TestSpec {
+  $schema?: string;
+  schemaVersion: 'assay.test.v1';
+  id: string;
+  title: string;
+  driver: DriverType;
+  metadata?: {
+    acRefs?: string[];
+    owner?: string;
+    authoredBy?: string;
+    tags?: string[];
+    readOnlySafe?: boolean;
+  };
+  environment?: {
+    baseUrlVar?: string;
+    allowedDomains?: string[];
+    authProfile?: string;
+    appName?: string;
+    desktopArgs?: string[];
+    cleanupCloseApp?: boolean;
+    networkMocks?: NetworkMock[];
+  };
+  steps: Step[];
+  budget?: {
+    maxStepRetries?: number;
+    timeoutMs?: number;
+  };
+}
+
+export interface ValidationError {
+  path: string;
+  message: string;
+}
+
+export interface RedactionSummary {
+  harHeadersScrubbedCount: number;
+  screenshotBoxesMaskedCount: number;
+  redactionVerified: boolean;
+}
+
+export interface StepOffset {
+  stepId: string;
+  videoOffsetMs: number;
+  snapshotDiffPath?: string;
+  screenshotPath?: string;
+  consoleErrorIds?: string[];
+  harEntryIndices?: number[];
+}
+
+export interface EvidenceManifest {
+  schemaVersion: 'evidence.manifest.v1';
+  runId: string;
+  testId: string;
+  buildSha?: string;
+  videoPath?: string;
+  contactSheetPath?: string;
+  scrubbedHarPath?: string;
+  consolePath?: string;
+  pageErrorsPath?: string;
+  desktopTracePath?: string;
+  redactionSummary: RedactionSummary;
+  stepOffsets: StepOffset[];
+}
+
+export type TriageCategory = 'PRODUCT_BUG' | 'UI_DRIFT' | 'FLAKE' | 'ENV_DATA' | 'MODEL_ERROR';
+
+export interface TriageReport {
+  category: TriageCategory;
+  confidence: number;
+  summary: string;
+  citedEvidenceIds: string[];
+  isExpectationBroken: boolean;
+  recommendedNextAction: string;
+}
+
+export interface TriageOutcome {
+  report: TriageReport;
+  source: 'role-05' | 'deterministic-fallback' | string;
+  provider?: string;
+  model?: string;
+  tokensIn?: number;
+  tokensOut?: number;
+  costUsd: number;
+  retriesUsed?: number;
+  warning?: string;
+}
+
+export interface AssertionResult {
+  assertionId: string;
+  kind?: string;
+  mode: AssertionMode;
+  verdict: 'PASS' | 'FAIL' | 'NEEDS_REVIEW' | 'AI_JUDGED';
+  confidence?: number;
+  citedEvidenceIds?: string[];
+  actual?: string;
+  expected?: string;
+  error?: string;
+  durationMs?: number;
+  costUsd: number;
+}
+
+export interface StepResult {
+  stepId: string;
+  order: number;
+  intent: string;
+  action: string;
+  state: string;
+  passed: boolean;
+  retriesUsed?: number;
+  matchedBy?: string;
+  assertions?: AssertionResult[];
+  errorCode?: string;
+  error?: string;
+  durationMs: number;
+}
+
+export interface RunResult {
+  runId: string;
+  testId: string;
+  specFile?: string;
+  sessionId?: string;
+  finalState: string;
+  passed: boolean;
+  llmCalls: number;
+  llmCostUsd: number;
+  stepsPassed: number;
+  stepsTotal: number;
+  durationMs: number;
+  evidenceManifestPath?: string;
+  errorCode?: string;
+  error?: string;
+  steps?: StepResult[];
+}
+
+export interface RunRecord {
+  runId: string;
+  specFile?: string;
+  testId: string;
+  baseUrl?: string;
+  bundleDir?: string;
+  result: RunResult;
+  manifest?: EvidenceManifest;
+  triage?: Record<string, TriageOutcome>;
+  approvalId?: string;
+  recordedAtUtc: string;
+}
+
+export type PatchType = 'LOCATOR_UPDATE' | 'STEP_SPLIT' | 'EXPECTATION_CHANGE';
+export type ApproverRole = 'analyst' | 'lead';
+
+export interface JSONPatchOp {
+  op: 'replace' | 'add' | 'remove';
+  path: string;
+  value?: unknown;
+}
+
+export interface HealProposal {
+  patchType: PatchType;
+  requiresLeadApproval: boolean;
+  stepId: string;
+  jsonPatchOps: JSONPatchOp[];
+  rationale: string;
+  citedRef: string;
+}
+
+export interface RiskAssessment {
+  effectivePatchType: PatchType;
+  requiresLeadApproval: boolean;
+  requiredRole: ApproverRole;
+  overrodeModelClaim: boolean;
+  reason?: string;
+}
+
+export interface ApprovalDecision {
+  approved: boolean;
+  httpStatus: number;
+  errorCode?: string;
+  approvedByRole?: string;
+  auditReason?: string;
+  reason?: string;
+}
+
+export interface DryRunResult {
+  passed: boolean;
+  exitCode: number;
+  llmCalls: number;
+  runResult: RunResult;
+  error?: string;
+}
+
+export interface HealDraft {
+  schemaVersion: string;
+  runId: string;
+  testId: string;
+  specFile: string;
+  baseUrl?: string;
+  failingStepId?: string;
+  status: string;
+  blockedReason?: string;
+  triage?: TriageReport;
+  proposal?: HealProposal;
+  risk?: RiskAssessment;
+  unifiedDiff?: string;
+  source?: string;
+  provider?: string;
+  model?: string;
+  costUsd: number;
+  approval?: ApprovalDecision;
+  dryRun?: DryRunResult;
+  updatedAt: string;
+}
+
+export interface ApprovalItem {
+  id: string;
+  runId: string;
+  testId: string;
+  bundleDir?: string;
+  draft: HealDraft;
+}

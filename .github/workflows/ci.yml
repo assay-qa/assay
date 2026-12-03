@@ -38,3 +38,44 @@ jobs:
 
       - name: Validate example test specs
         run: ./assay validate examples/web-checkout-promo.assay.json examples/hybrid-electron-export.assay.json
+
+  studio-ui:
+    name: Studio SPA & Go Embed (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: studio/package-lock.json
+
+      - name: Install Studio dependencies
+        working-directory: studio
+        run: npm ci
+
+      - name: Typecheck and test Studio SPA
+        working-directory: studio
+        run: npm run typecheck && npm test
+
+      - name: Build Studio SPA assets
+        working-directory: studio
+        run: npm run build
+
+      - name: Test embedded Studio assets and build binary
+        run: |
+          go test -tags embed_studio -race -v ./studio/...
+          go build -tags embed_studio -o assay ./cmd/assay

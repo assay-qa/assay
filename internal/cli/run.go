@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	iofs "io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/assay-qa/assay/internal/coverage"
 	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/heal"
 	"github.com/assay-qa/assay/internal/model"
@@ -49,6 +51,9 @@ type RunReport struct {
 	AbortedSpecs           int                             `json:"abortedSpecs"`
 	QuarantinedFailedSpecs int                             `json:"quarantinedFailedSpecs,omitempty"`
 	QuarantinedTests       []string                        `json:"quarantinedTests,omitempty"`
+	ACCoveragePct          *float64                        `json:"acCoveragePct,omitempty"`
+	ACCoveredCount         int                             `json:"acCoveredCount,omitempty"`
+	ACTotalCount           int                             `json:"acTotalCount,omitempty"`
 	TotalLLMCalls          int                             `json:"totalLlmCalls"`
 	TotalCostUSD           float64                         `json:"totalCostUsd"`
 	DurationMS             int64                           `json:"durationMs"`
@@ -72,6 +77,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	parallel := fs.Int("parallel", 1, "Maximum concurrent spec executions in isolated browser sessions (UNV-02 safe CI cap: 4)")
 	junitPath := fs.String("junit", "", "Write JUnit XML report to path")
 	sarifPath := fs.String("sarif", "", "Write SARIF v2.1.0 JSON report to path")
+	prSummaryPath := fs.String("pr-summary", "", "Write GitHub-flavored Markdown PR comment summary to path")
+	acFilePath := fs.String("ac-file", "", "Optional local Acceptance Criteria file path for AC coverage reporting")
 	flakeStorePath := fs.String("flake-store", "", "Rolling FlakeRecord JSON store path (defaults to .assay/flakes.json when --allow-quarantined-pass is set)")
 	allowQuarantinedPass := fs.Bool("allow-quarantined-pass", false, "Return exit code 3 when only quarantined tests fail")
 	triageOnFail := fs.Bool("triage", false, "Run ROLE-05 failure triage (with deterministic fallback) on failed specs")
@@ -89,7 +96,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--pr-summary <path>] [--ac-file <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -489,6 +496,75 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 					report.HealDrafts[res.TestID] = draft
 				}
 			}
+		}
+	}
+
+	var covMatrixPtr *coverage.Matrix
+	trimmedPRSummary := strings.TrimSpace(*prSummaryPath)
+	trimmedACFile := strings.TrimSpace(*acFilePath)
+	hasSpecACRefs := false
+	for _, item := range loaded {
+		if item.spec != nil && item.spec.Metadata != nil && len(item.spec.Metadata.ACRefs) > 0 {
+			hasSpecACRefs = true
+			break
+		}
+	}
+	if trimmedPRSummary != "" || trimmedACFile != "" || hasSpecACRefs {
+		covFlakePath := resolvedFlakePath
+		if covFlakePath == "" {
+			defaultFlake := filepath.Join(".assay", "flakes.json")
+			if _, statErr := os.Stat(defaultFlake); statErr == nil {
+				covFlakePath = defaultFlake
+			}
+		}
+		latestRuns := make(map[string]coverage.RunOutcome, len(report.Results))
+		nowUTC := time.Now().UTC()
+		for _, res := range report.Results {
+			latestRuns[res.TestID] = coverage.RunOutcome{
+				TestID:     res.TestID,
+				RunID:      res.RunID,
+				Passed:     res.Passed,
+				RecordedAt: nowUTC,
+			}
+		}
+		var acFiles []string
+		if trimmedACFile != "" {
+			acFiles = append(acFiles, trimmedACFile)
+		}
+		covEng := coverage.NewEngine(nil)
+		covMatrix, covErr := covEng.Compute(context.Background(), coverage.Options{
+			SpecPaths:      files,
+			ACFiles:        acFiles,
+			FlakeStorePath: covFlakePath,
+			LatestRuns:     latestRuns,
+		})
+		if covErr != nil {
+			if trimmedACFile != "" {
+				fmt.Fprintf(stderr, "run: compute ac coverage: %v\n", covErr)
+				return ExitConfigOrInfra
+			}
+			report.Warnings = append(report.Warnings, fmt.Sprintf("warning: ac coverage calculation failed: %v", covErr))
+		} else {
+			covMatrixPtr = &covMatrix
+			if covMatrix.Summary.TotalACs > 0 {
+				pct := covMatrix.Summary.CoveragePct
+				report.ACCoveragePct = &pct
+				report.ACCoveredCount = covMatrix.Summary.CoveredPassing
+				report.ACTotalCount = covMatrix.Summary.TotalACs
+			}
+		}
+	}
+
+	if trimmedPRSummary != "" {
+		opts := PRSummaryOptions{
+			BaseURL:              strings.TrimSpace(*baseURL),
+			Env:                  strings.TrimSpace(os.Getenv("ASSAY_ENV")),
+			EvidenceArtifactName: strings.TrimSpace(os.Getenv("ASSAY_EVIDENCE_ARTIFACT_NAME")),
+			Coverage:             covMatrixPtr,
+		}
+		if pErr := WritePRSummary(trimmedPRSummary, report, specByPath, opts); pErr != nil {
+			fmt.Fprintf(stderr, "run: write pr summary: %v\n", pErr)
+			return ExitConfigOrInfra
 		}
 	}
 

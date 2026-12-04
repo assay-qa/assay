@@ -1,0 +1,277 @@
+name: 'Assay QA Action'
+description: 'Run Assay deterministic-first QA suites, upload Evidence Bundles, and post structured Markdown PR summaries.'
+
+inputs:
+  suite:
+    description: 'Spec file path or glob pattern(s) passed to assay run'
+    required: false
+    default: 'tests/**/*.assay.json'
+  env:
+    description: 'Target environment label (e.g. staging, preview, prod)'
+    required: false
+    default: 'staging'
+  base-url:
+    description: 'Override base URL ({{BASE_URL}}) for specs'
+    required: false
+    default: ''
+  parallel:
+    description: 'Maximum concurrent spec executions in isolated browser sessions'
+    required: false
+    default: '4'
+  triage-on-fail:
+    description: 'Run ROLE-05 failure triage (with deterministic fallback) on failed specs'
+    required: false
+    default: 'true'
+  post-pr-comment:
+    description: 'Create or update a sticky PR comment with the Markdown summary'
+    required: false
+    default: 'true'
+  api-key-secret:
+    description: 'Optional BYOK LLM API key secret forwarded to Assay providers'
+    required: false
+    default: ''
+  ac-file:
+    description: 'Optional local Acceptance Criteria file path (JSON/Markdown/text) for AC coverage reporting'
+    required: false
+    default: ''
+  config:
+    description: 'Optional assay.config.json path for Model SPI routing'
+    required: false
+    default: ''
+  allow-quarantined-pass:
+    description: 'Return quarantined status instead of failing when only quarantined specs fail'
+    required: false
+    default: 'false'
+  strict-soft:
+    description: 'Fail run when any soft assertion resolves to NEEDS_REVIEW'
+    required: false
+    default: 'false'
+  evidence-artifact-name:
+    description: 'Optional workflow artifact name for uploaded Evidence Bundles'
+    required: false
+    default: ''
+
+outputs:
+  status:
+    description: 'Run status (passed, failed, or quarantined)'
+    value: ${{ steps.run.outputs.status }}
+  pass-count:
+    description: 'Number of passing specs'
+    value: ${{ steps.run.outputs.pass-count }}
+  fail-count:
+    description: 'Number of failing specs'
+    value: ${{ steps.run.outputs.fail-count }}
+  ac-coverage-pct:
+    description: 'Acceptance Criteria coverage percentage'
+    value: ${{ steps.run.outputs.ac-coverage-pct }}
+  llm-cost-usd:
+    description: 'Total LLM cost in USD for the run and triage'
+    value: ${{ steps.run.outputs.llm-cost-usd }}
+  evidence-artifact-name:
+    description: 'Name of the uploaded Evidence Bundle workflow artifact'
+    value: ${{ steps.run.outputs.evidence-artifact-name }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Ensure Assay CLI is installed
+      id: setup-assay
+      shell: bash
+      env:
+        ASSAY_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if command -v assay >/dev/null 2>&1; then
+          exit 0
+        fi
+        BIN_DIR="${RUNNER_TEMP}/assay-bin"
+        mkdir -p "${BIN_DIR}"
+        (cd "${ASSAY_ACTION_PATH}" && go build -o "${BIN_DIR}/assay" ./cmd/assay)
+        echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run Assay suite
+      id: run
+      shell: bash
+      env:
+        INPUT_SUITE: ${{ inputs.suite }}
+        INPUT_ENV: ${{ inputs.env }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_PARALLEL: ${{ inputs.parallel }}
+        INPUT_TRIAGE_ON_FAIL: ${{ inputs.triage-on-fail }}
+        INPUT_API_KEY_SECRET: ${{ inputs.api-key-secret }}
+        INPUT_AC_FILE: ${{ inputs.ac-file }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_ALLOW_QUARANTINED_PASS: ${{ inputs.allow-quarantined-pass }}
+        INPUT_STRICT_SOFT: ${{ inputs.strict-soft }}
+        INPUT_EVIDENCE_ARTIFACT_NAME: ${{ inputs.evidence-artifact-name }}
+      run: |
+        set -euo pipefail
+
+        WORK_DIR="${RUNNER_TEMP}/assay-action"
+        EVIDENCE_DIR="${WORK_DIR}/evidence"
+        SUMMARY_MD="${WORK_DIR}/pr-summary.md"
+        REPORT_JSON="${WORK_DIR}/run-report.json"
+        JUNIT_XML="${WORK_DIR}/junit.xml"
+        SARIF_JSON="${WORK_DIR}/assay.sarif.json"
+        mkdir -p "${EVIDENCE_DIR}"
+
+        ARTIFACT_NAME="${INPUT_EVIDENCE_ARTIFACT_NAME}"
+        if [[ -z "${ARTIFACT_NAME}" ]]; then
+          ARTIFACT_NAME="assay-evidence-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
+        fi
+
+        export ASSAY_ENV="${INPUT_ENV}"
+        export ASSAY_EVIDENCE_ARTIFACT_NAME="${ARTIFACT_NAME}"
+
+        if [[ -n "${INPUT_API_KEY_SECRET}" ]]; then
+          export ASSAY_API_KEY="${INPUT_API_KEY_SECRET}"
+          export OPENAI_API_KEY="${OPENAI_API_KEY:-${INPUT_API_KEY_SECRET}}"
+          export GEMINI_API_KEY="${GEMINI_API_KEY:-${INPUT_API_KEY_SECRET}}"
+          export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-${INPUT_API_KEY_SECRET}}"
+        fi
+
+        CMD=(
+          assay run
+          --parallel "${INPUT_PARALLEL:-4}"
+          --evidence-dir "${EVIDENCE_DIR}"
+          --pr-summary "${SUMMARY_MD}"
+          --junit "${JUNIT_XML}"
+          --sarif "${SARIF_JSON}"
+          --json
+        )
+
+        if [[ -n "${INPUT_BASE_URL}" ]]; then
+          CMD+=(--base-url "${INPUT_BASE_URL}")
+        fi
+        if [[ "${INPUT_TRIAGE_ON_FAIL}" == "true" ]]; then
+          CMD+=(--triage)
+        fi
+        if [[ -n "${INPUT_AC_FILE}" ]]; then
+          CMD+=(--ac-file "${INPUT_AC_FILE}")
+        fi
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          CMD+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ "${INPUT_ALLOW_QUARANTINED_PASS}" == "true" ]]; then
+          CMD+=(--allow-quarantined-pass)
+        fi
+        if [[ "${INPUT_STRICT_SOFT}" == "true" ]]; then
+          CMD+=(--strict-soft)
+        fi
+
+        SUITE_STR="${INPUT_SUITE:-tests/**/*.assay.json}"
+        read -r -a SUITE_PATTERNS <<< "${SUITE_STR}"
+        CMD+=("${SUITE_PATTERNS[@]}")
+
+        set +e
+        "${CMD[@]}" > "${REPORT_JSON}"
+        EXIT_CODE=$?
+        set -e
+
+        case "${EXIT_CODE}" in
+          0)
+            STATUS="passed"
+            ;;
+          3)
+            STATUS="quarantined"
+            ;;
+          *)
+            STATUS="failed"
+            ;;
+        esac
+
+        PASS_COUNT="0"
+        FAIL_COUNT="0"
+        AC_COVERAGE_PCT="0"
+        LLM_COST_USD="0"
+        if [[ -s "${REPORT_JSON}" ]] && command -v jq >/dev/null 2>&1; then
+          PASS_COUNT="$(jq -r '.passedSpecs // 0' "${REPORT_JSON}" 2>/dev/null || echo 0)"
+          FAIL_COUNT="$(jq -r '.failedSpecs // 0' "${REPORT_JSON}" 2>/dev/null || echo 0)"
+          AC_COVERAGE_PCT="$(jq -r '.acCoveragePct // 0' "${REPORT_JSON}" 2>/dev/null || echo 0)"
+          LLM_COST_USD="$(jq -r '.totalCostUsd // 0' "${REPORT_JSON}" 2>/dev/null || echo 0)"
+        fi
+
+        {
+          echo "status=${STATUS}"
+          echo "pass-count=${PASS_COUNT}"
+          echo "fail-count=${FAIL_COUNT}"
+          echo "ac-coverage-pct=${AC_COVERAGE_PCT}"
+          echo "llm-cost-usd=${LLM_COST_USD}"
+          echo "evidence-artifact-name=${ARTIFACT_NAME}"
+          echo "exit-code=${EXIT_CODE}"
+          echo "summary-path=${SUMMARY_MD}"
+          echo "evidence-dir=${EVIDENCE_DIR}"
+        } >> "${GITHUB_OUTPUT}"
+
+        if [[ -s "${SUMMARY_MD}" ]] && [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          cat "${SUMMARY_MD}" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+    - name: Upload Evidence Bundles
+      id: upload-evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.run.outputs.evidence-artifact-name }}
+        path: ${{ steps.run.outputs.evidence-dir }}
+        if-no-files-found: ignore
+
+    - name: Post or update PR summary comment
+      id: pr-comment
+      if: always() && inputs.post-pr-comment == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      env:
+        ASSAY_SUMMARY_PATH: ${{ steps.run.outputs.summary-path }}
+      with:
+        script: |
+          const fs = require('fs');
+          const summaryPath = process.env.ASSAY_SUMMARY_PATH || '';
+          if (!summaryPath || !fs.existsSync(summaryPath)) {
+            core.info('No Assay PR summary file found; skipping PR comment.');
+            return;
+          }
+          const body = fs.readFileSync(summaryPath, 'utf8').trim();
+          if (!body) {
+            core.info('Assay PR summary file is empty; skipping PR comment.');
+            return;
+          }
+          const marker = '<!-- assay-pr-summary -->';
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const comments = await github.paginate(github.rest.issues.listComments, {
+            owner,
+            repo,
+            issue_number,
+            per_page: 100,
+          });
+          const existing = comments.find((c) => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner,
+              repo,
+              comment_id: existing.id,
+              body,
+            });
+            core.info(`Updated Assay PR summary comment #${existing.id}.`);
+          } else {
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body,
+            });
+            core.info('Created Assay PR summary comment.');
+          }
+
+    - name: Finalize Assay status
+      id: finalize
+      if: always()
+      shell: bash
+      env:
+        ASSAY_EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+      run: |
+        code="${ASSAY_EXIT_CODE:-1}"
+        if [[ "${code}" == "0" || "${code}" == "3" ]]; then
+          exit 0
+        fi
+        exit "${code}"

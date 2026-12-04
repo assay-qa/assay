@@ -34,6 +34,7 @@ type Dependencies struct {
 	TriageRouter   *model.RoleRouter
 	HealRouter     *model.RoleRouter
 	GenerateRouter *model.RoleRouter
+	EvalRouter     *model.RoleRouter
 	SnapshotSource generate.SnapshotSource
 }
 
@@ -75,10 +76,12 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runHeal(rest, stdout, stderr, deps)
 	case "generate":
 		return runGenerate(rest, stdout, stderr, deps)
+	case "eval":
+		return runEval(rest, stdout, stderr, deps)
 	case "studio":
 		return runStudio(rest, stdout, stderr, deps)
-	case "coverage", "eval":
-		fmt.Fprintf(stderr, "assay %s: not yet implemented in Phase 0 skeleton (planned for Phase 1)\n", cmd)
+	case "coverage":
+		fmt.Fprintf(stderr, "assay %s: not yet implemented (planned for Sprint 2B)\n", cmd)
 		return ExitConfigOrInfra
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
@@ -116,6 +119,7 @@ Usage:
 
 Available Commands:
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
+  eval        Run the Golden Model Evaluation Harness (Macro-F1, safety gate, cost)
   gc          Prune old local Evidence Bundles while keeping newest runs
   generate    Draft and compile *.assay.json specs from ACs with ROLE-01/ROLE-02
   heal        Propose & apply approval-gated JSON Patch repairs with ROLE-06
@@ -127,8 +131,7 @@ Available Commands:
   version     Print Assay CLI version metadata
   help        Show this help message
 
-Planned Phase 1 Commands:
+Planned Sprint 2B Commands:
   coverage    Compute AC coverage matrix (ROLE-07 + acRefs)
-  eval        Run the Model SPI golden evaluation harness
 `)
 }

@@ -189,9 +189,14 @@ func (b *BrowserDriver) ConnectCDP(ctx context.Context, sessionID string, port i
 	}
 
 	b.mu.Lock()
+	cfg := b.cfg
+	allowedDomains := NormalizeAllowedDomains(b.cfg.AllowedDomains)
+	if pErr := ValidateSessionContainment(cfg); pErr != nil {
+		b.mu.Unlock()
+		return pErr
+	}
 	b.sessionID = sessionID
 	mocks := append([]spec.NetworkMock(nil), b.cfg.NetworkMocks...)
-	allowedDomains := append([]string(nil), b.cfg.AllowedDomains...)
 	timeout := b.cfg.DefaultTimeout
 	b.abortedPatterns = nil
 	b.mu.Unlock()
@@ -213,9 +218,14 @@ func (b *BrowserDriver) OpenSession(ctx context.Context, sessionID string) error
 	}
 
 	b.mu.Lock()
+	cfg := b.cfg
+	allowedDomains := NormalizeAllowedDomains(b.cfg.AllowedDomains)
+	if pErr := ValidateSessionContainment(cfg); pErr != nil {
+		b.mu.Unlock()
+		return pErr
+	}
 	b.sessionID = sessionID
 	mocks := append([]spec.NetworkMock(nil), b.cfg.NetworkMocks...)
-	allowedDomains := append([]string(nil), b.cfg.AllowedDomains...)
 	timeout := b.cfg.DefaultTimeout
 	b.abortedPatterns = nil
 	b.mu.Unlock()
@@ -334,6 +344,17 @@ func (b *BrowserDriver) ExecuteStep(ctx context.Context, step spec.Step) (Action
 	b.mu.RLock()
 	cfg := b.cfg
 	b.mu.RUnlock()
+
+	if pErr := ValidateStepPolicy(cfg, TargetWeb, step); pErr != nil {
+		return ActionResult{
+			OK:          false,
+			ErrorCode:   ErrCodeDriverPolicy,
+			ErrorMsg:    pErr.Message,
+			Disposition: Disposition{Delivery: "rejected", Retry: RetryUnsafe},
+			Data:        map[string]any{"upstreamCode": "POLICY_DENIED"},
+			DurationMS:  time.Since(t0).Milliseconds(),
+		}, nil
+	}
 
 	stepTimeout := cfg.DefaultTimeout
 	if step.TimeoutMS > 0 {
@@ -1025,6 +1046,10 @@ func (b *BrowserDriver) runCLI(
 	headed := b.cfg.Headed
 	binary := b.binary
 	runner := b.runner
+	actionPolicyFile := ""
+	if b.cfg.ActionPolicy != nil {
+		actionPolicyFile = strings.TrimSpace(b.cfg.ActionPolicy.ActionPolicyFile)
+	}
 	if timeout <= 0 {
 		timeout = b.cfg.DefaultTimeout
 	}
@@ -1033,7 +1058,7 @@ func (b *BrowserDriver) runCLI(
 	}
 	b.mu.RUnlock()
 
-	args := make([]string, 0, len(cmdArgs)+8)
+	args := make([]string, 0, len(cmdArgs)+10)
 	if sessionID != "" {
 		args = append(args, "--session", sessionID)
 	}
@@ -1042,6 +1067,9 @@ func (b *BrowserDriver) runCLI(
 	}
 	if len(allowedDomains) > 0 {
 		args = append(args, "--allowed-domains", strings.Join(allowedDomains, ","))
+	}
+	if actionPolicyFile != "" {
+		args = append(args, "--action-policy", actionPolicyFile)
 	}
 	hasJSON := false
 	for _, a := range cmdArgs {

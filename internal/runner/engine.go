@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -34,7 +35,10 @@ type Options struct {
 	RunID            string
 	SessionID        string
 	SpecFile         string
+	Env              string
 	BaseURL          string
+	AllowedDomains   []string
+	ActionPolicy     *driver.ActionPolicy
 	Headed           bool
 	SkipSoft         bool
 	StrictSoft       bool
@@ -129,9 +133,37 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		baseURL = strings.TrimSpace(os.Getenv(s.Environment.BaseURLVar))
 	}
 
+	effectiveAllowedDomains := driver.NormalizeAllowedDomains(r.opts.AllowedDomains)
+	if len(effectiveAllowedDomains) == 0 && s.Environment != nil {
+		effectiveAllowedDomains = driver.NormalizeAllowedDomains(s.Environment.AllowedDomains)
+	}
+	effectivePolicy := r.opts.ActionPolicy
+	if driver.IsProductionEnv(r.opts.Env) {
+		if s.Metadata == nil || !s.Metadata.ReadOnlySafe {
+			out.FinalState = StateAborted
+			out.ErrorCode = driver.ErrCodeDriverPolicy
+			out.Error = fmt.Sprintf("spec %s cannot run in production without metadata.readOnlySafe=true", s.ID)
+			out.DurationMS = time.Since(started).Milliseconds()
+			return out, nil
+		}
+		if len(effectiveAllowedDomains) == 0 {
+			out.FinalState = StateAborted
+			out.ErrorCode = driver.ErrCodeDriverPolicy
+			out.Error = "--env production requires a non-empty --allowed-domains allowlist"
+			out.DurationMS = time.Since(started).Milliseconds()
+			return out, nil
+		}
+		if effectivePolicy == nil {
+			effectivePolicy = driver.ProductionReadOnlyPolicy()
+		}
+	}
+
 	if cfgDrv, ok := r.driver.(driver.ConfigurableSessionDriver); ok {
 		cfg := driver.SessionConfig{
+			Env:            r.opts.Env,
 			BaseURL:        baseURL,
+			AllowedDomains: effectiveAllowedDomains,
+			ActionPolicy:   effectivePolicy,
 			Headed:         r.opts.Headed,
 			DefaultTimeout: r.opts.DefaultTimeout,
 			ProbeTimeout:   r.opts.ProbeTimeout,
@@ -140,7 +172,6 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 			cfg.DefaultTimeout = time.Duration(s.Budget.TimeoutMS) * time.Millisecond
 		}
 		if s.Environment != nil {
-			cfg.AllowedDomains = s.Environment.AllowedDomains
 			cfg.AuthProfile = s.Environment.AuthProfile
 			cfg.AppName = s.Environment.AppName
 			cfg.DesktopArgs = append([]string(nil), s.Environment.DesktopArgs...)
@@ -153,6 +184,10 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 	if err := r.driver.OpenSession(ctx, sessionID); err != nil {
 		out.FinalState = StateAborted
 		out.ErrorCode = "ASY-DRV-INFRA"
+		var polErr *driver.PolicyError
+		if errors.As(err, &polErr) {
+			out.ErrorCode = driver.ErrCodeDriverPolicy
+		}
 		out.Error = err.Error()
 		out.DurationMS = time.Since(started).Milliseconds()
 		return out, nil

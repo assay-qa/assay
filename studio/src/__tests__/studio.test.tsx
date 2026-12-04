@@ -5,9 +5,10 @@ import { validateSpec } from '../lib/validateSpec';
 import { StudioWSClient } from '../lib/wsClient';
 import { WorkspaceView } from '../components/WorkspaceView';
 import { GenerateWizardView } from '../components/GenerateWizardView';
+import { CoverageDashboardView } from '../components/CoverageDashboardView';
 import { EvidenceTriageView } from '../components/EvidenceTriageView';
 import { HealDiffModal } from '../components/HealDiffModal';
-import type { ApprovalItem, RunRecord, TestSpec } from '../types/assay';
+import type { ApprovalItem, CoverageResponse, RunRecord, TestSpec } from '../types/assay';
 
 describe('validateSpec', () => {
   it('accepts valid assay.test.v1 specs and rejects missing plain-English intent', () => {
@@ -338,5 +339,116 @@ describe('GenerateWizardView (SCR-02)', () => {
     });
 
     vi.unstubAllGlobals();
+  });
+});
+
+describe('CoverageDashboardView (SCR-05)', () => {
+  it('renders KPIs, filters uncovered/quarantined items, displays flake table, and drafts uncovered ACs', () => {
+    const mockCoverage: CoverageResponse = {
+      generatedAtUtc: '2026-12-03T12:00:00Z',
+      env: 'staging',
+      pendingApprovals: 1,
+      mapperSource: 'role-07',
+      costUsd: 0.0005,
+      summary: {
+        totalAcs: 3,
+        coveredPassing: 1,
+        coveredFailing: 0,
+        coveredFlakyQuarantined: 1,
+        partial: 0,
+        uncovered: 1,
+        coveragePct: 33.3,
+        linkedPct: 66.7,
+        meanFlakeScore: 24.5,
+        quarantinedTests: 1,
+      },
+      entries: [
+        {
+          acId: 'PAY-142#AC-1',
+          storyId: 'PAY-142',
+          text: 'Valid promo passes',
+          status: 'COVERED_PASSING',
+          linkedTests: [
+            {
+              testId: 'tst_promo',
+              specPath: 'tests/promo.assay.json',
+              title: 'Promo test',
+              flakeScore: 0,
+              quarantined: false,
+              hasAssertions: true,
+            },
+          ],
+          lastRunStatus: 'PASS',
+          maxFlakeScore: 0,
+        },
+        {
+          acId: 'AUTH-19#AC-2',
+          storyId: 'AUTH-19',
+          text: 'SSO login',
+          status: 'COVERED_FLAKY_QUARANTINED',
+          linkedTests: [
+            {
+              testId: 'tst_sso',
+              specPath: 'tests/sso.assay.json',
+              title: 'SSO login',
+              flakeScore: 49,
+              quarantined: true,
+              hasAssertions: true,
+            },
+          ],
+          lastRunStatus: 'QUARANTINED',
+          maxFlakeScore: 49,
+        },
+        {
+          acId: 'PAY-142#AC-4',
+          storyId: 'PAY-142',
+          text: 'Expired coupon disabled at checkout',
+          status: 'UNCOVERED',
+          lastRunStatus: 'UNRUN',
+          maxFlakeScore: 0,
+        },
+      ],
+      flakeRecords: [
+        {
+          testId: 'tst_sso',
+          windowSize: 20,
+          totalRuns: 8,
+          flips: 3,
+          flakyPasses: 3,
+          consecutiveFlakyPasses: 3,
+          flakeScore: 49.0,
+          status: 'QUARANTINED',
+          quarantined: true,
+          updatedAt: '2026-12-03T11:50:00Z',
+        },
+      ],
+    };
+
+    const onDraftAC = vi.fn();
+    const onOpenSpec = vi.fn();
+    const onOpenApprovals = vi.fn();
+
+    render(
+      <CoverageDashboardView
+        initialData={mockCoverage}
+        onDraftAC={onDraftAC}
+        onOpenSpec={onOpenSpec}
+        onOpenApprovals={onOpenApprovals}
+      />,
+    );
+
+    expect(screen.getByText('33.3% (1/3)')).toBeInTheDocument();
+    expect(screen.getByText('COVERED_FLAKY_QUARANTINED')).toBeInTheDocument();
+    expect(screen.getByText('YES (non-green)')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Uncovered (1)' }));
+    expect(screen.getByText('PAY-142#AC-4')).toBeInTheDocument();
+    expect(screen.queryByText('PAY-142#AC-1')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '+ Draft AC' }));
+    expect(onDraftAC).toHaveBeenCalledWith(expect.objectContaining({ acId: 'PAY-142#AC-4' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review Heal Queue' }));
+    expect(onOpenApprovals).toHaveBeenCalled();
   });
 });

@@ -93,8 +93,8 @@ func TestValidateValidAndInvalid(t *testing.T) {
 
 func TestUnknownAndPlannedCommands(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	if code := ExecuteWithDeps([]string{"coverage"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
-		t.Fatalf("expected exit %d for planned stub, got %d", ExitConfigOrInfra, code)
+	if code := ExecuteWithDeps([]string{"coverage", "unexpected-positional"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+		t.Fatalf("expected exit %d for invalid coverage args, got %d", ExitConfigOrInfra, code)
 	}
 	errBuf.Reset()
 	if code := ExecuteWithDeps([]string{"bogus"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {

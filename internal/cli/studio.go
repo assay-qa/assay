@@ -27,13 +27,14 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
 	upstreamWS := fs.String("upstream-ws", "", "Optional loopback agent-browser stream ws:// URL to proxy 1:1")
 	workDir := fs.String("dir", ".", "Workspace directory holding *.assay.json specs")
+	acFile := fs.String("ac-file", "", "Optional default AC file shown in Studio SCR-05 Coverage Dashboard")
 	session := fs.String("session", "", "Optional agent-browser session ID for live snapshot tap")
 
 	if err := fs.Parse(args); err != nil {
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "Usage: assay studio [--port 4900] [--env <name>] [--base-url <url>] [--evidence-dir <dir>] [--config <path>] [--upstream-ws <ws://...>] [--dir <path>]")
+		fmt.Fprintln(stderr, "Usage: assay studio [--port 4900] [--env <name>] [--base-url <url>] [--evidence-dir <dir>] [--config <path>] [--upstream-ws <ws://...>] [--dir <path>] [--ac-file <path>]")
 		return ExitConfigOrInfra
 	}
 	if *port < 0 || *port > 65535 {
@@ -42,7 +43,7 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 
 	var sharedRouter *model.RoleRouter
-	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil || deps.GenerateRouter == nil) {
+	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil || deps.GenerateRouter == nil || deps.CoverageRouter == nil) {
 		built, err := buildRouterFromConfigPath(*configPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "studio: %v\n", err)
@@ -61,6 +62,10 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	generateRouter := deps.GenerateRouter
 	if generateRouter == nil {
 		generateRouter = sharedRouter
+	}
+	coverageRouter := deps.CoverageRouter
+	if coverageRouter == nil {
+		coverageRouter = sharedRouter
 	}
 
 	var browserBin string
@@ -111,8 +116,10 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		TriageRouter:           triageRouter,
 		HealRouter:             healRouter,
 		GenerateRouter:         generateRouter,
+		CoverageRouter:         coverageRouter,
 		GenerateSnapshotSource: deps.SnapshotSource,
 		SnapshotProvider:       snapProv,
+		DefaultACFile:          strings.TrimSpace(*acFile),
 		StaticFS:               studioassets.DistFS(),
 	})
 	if err != nil {

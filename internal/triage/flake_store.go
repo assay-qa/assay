@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -138,6 +139,26 @@ func (s *FileFlakeStore) IsQuarantined(testID string) (bool, error) {
 		return false, err
 	}
 	return rec.Quarantined, nil
+}
+
+// ListRecords returns all stored FlakeRecord entries sorted deterministically by TestID.
+func (s *FileFlakeStore) ListRecords() ([]FlakeRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	records, err := s.loadLocked()
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(records))
+	for k := range records {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]FlakeRecord, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, records[k])
+	}
+	return out, nil
 }
 
 func (s *FileFlakeStore) loadLocked() (map[string]FlakeRecord, error) {

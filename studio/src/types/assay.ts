@@ -351,3 +351,74 @@ export interface GenerateResponse {
   saved?: boolean;
   savedPath?: string;
 }
+
+export type CoverageStatus =
+  | 'COVERED_PASSING'
+  | 'COVERED_FAILING'
+  | 'COVERED_FLAKY_QUARANTINED'
+  | 'PARTIAL'
+  | 'UNCOVERED';
+
+export interface LinkedTestCoverage {
+  testId: string;
+  specPath: string;
+  title: string;
+  matchedClauses?: string[];
+  lastPassed?: boolean;
+  lastRunId?: string;
+  flakeScore: number;
+  flakeStatus?: string;
+  quarantined: boolean;
+  hasAssertions: boolean;
+}
+
+export interface CoverageEntry {
+  acId: string;
+  storyId?: string;
+  text: string;
+  status: CoverageStatus;
+  linkedTests?: LinkedTestCoverage[];
+  missingClauses?: string[];
+  lastRunStatus: string;
+  maxFlakeScore: number;
+  source?: string;
+}
+
+export interface CoverageSummary {
+  totalAcs: number;
+  coveredPassing: number;
+  coveredFailing: number;
+  coveredFlakyQuarantined: number;
+  partial: number;
+  uncovered: number;
+  coveragePct: number;
+  linkedPct: number;
+  meanFlakeScore: number;
+  quarantinedTests: number;
+}
+
+export interface FlakeRecord {
+  testId: string;
+  windowSize: number;
+  totalRuns: number;
+  flips: number;
+  flakyPasses: number;
+  consecutiveFlakyPasses: number;
+  flakeScore: number;
+  status: string;
+  quarantined: boolean;
+  updatedAt: string;
+}
+
+export interface CoverageResponse {
+  generatedAtUtc: string;
+  summary: CoverageSummary;
+  entries: CoverageEntry[];
+  flakeRecords?: FlakeRecord[];
+  mapperSource: string;
+  costUsd: number;
+  warnings?: string[];
+  env: string;
+  pendingApprovals: number;
+  acFile?: string;
+}

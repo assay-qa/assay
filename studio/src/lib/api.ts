@@ -1,6 +1,7 @@
 import type {
   ApprovalItem,
   ApproverRole,
+  CoverageResponse,
   GenerateRequest,
   GenerateResponse,
   RunRecord,
@@ -156,4 +157,9 @@ export async function generateSpec(params: GenerateRequest): Promise<GenerateRes
     method: 'POST',
     body: JSON.stringify(params),
   });
+}
+
+export async function fetchCoverage(acFile?: string): Promise<CoverageResponse> {
+  const query = acFile && acFile.trim() ? `?acFile=${encodeURIComponent(acFile.trim())}` : '';
+  return apiFetch(`/api/v1/coverage${query}`);
 }

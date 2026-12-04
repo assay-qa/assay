@@ -47,8 +47,11 @@ type Config struct {
 	TriageRouter           *model.RoleRouter
 	HealRouter             *model.RoleRouter
 	GenerateRouter         *model.RoleRouter
+	CoverageRouter         *model.RoleRouter
 	GenerateSnapshotSource generate.SnapshotSource
 	SnapshotProvider       SnapshotProvider
+	FlakeStorePath         string
+	DefaultACFile          string
 	StaticFS               iofs.FS
 }
 
@@ -101,6 +104,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if strings.TrimSpace(cfg.EvidenceDir) == "" {
 		cfg.EvidenceDir = filepath.Join(cfg.WorkDir, ".assay", "evidence")
+	}
+	if strings.TrimSpace(cfg.FlakeStorePath) == "" {
+		cfg.FlakeStorePath = filepath.Join(cfg.WorkDir, ".assay", "flakes.json")
 	}
 	if strings.TrimSpace(cfg.EnvName) == "" {
 		cfg.EnvName = "local"

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/assay-qa/assay/internal/coverage"
 	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/heal"
@@ -51,6 +52,8 @@ func (s *Server) routeAuthenticatedAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSpecsPut(w, r)
 	case path == "/api/v1/generate" && r.Method == http.MethodPost:
 		s.handleGenerate(w, r)
+	case path == "/api/v1/coverage" && r.Method == http.MethodGet:
+		s.handleCoverage(w, r)
 	default:
 		writeJSONError(w, http.StatusNotFound, "ASY-STUDIO-NOT_FOUND", "unknown Studio API route")
 	}
@@ -695,6 +698,75 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSONResponse(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCoverage(w http.ResponseWriter, r *http.Request) {
+	acFileParam := strings.TrimSpace(r.URL.Query().Get("acFile"))
+	if acFileParam == "" {
+		acFileParam = strings.TrimSpace(s.cfg.DefaultACFile)
+	}
+
+	var acFiles []string
+	if acFileParam != "" {
+		resolved, ok := s.resolveSafeWorkPath(acFileParam)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "ASY-STUDIO-PATH", "acFile escapes workspace directory")
+			return
+		}
+		acFiles = append(acFiles, resolved)
+	}
+
+	latestRuns := make(map[string]coverage.RunOutcome)
+	s.mu.RLock()
+	for _, runID := range s.runOrder {
+		rec := s.runs[runID]
+		if rec == nil || rec.TestID == "" {
+			continue
+		}
+		recTime, _ := time.Parse(time.RFC3339, rec.RecordedAtUTC)
+		latestRuns[rec.TestID] = coverage.RunOutcome{
+			TestID:     rec.TestID,
+			RunID:      rec.RunID,
+			Passed:     rec.Result.Passed,
+			RecordedAt: recTime,
+		}
+	}
+	s.mu.RUnlock()
+
+	eng := coverage.NewEngine(s.cfg.CoverageRouter)
+	matrix, err := eng.Compute(r.Context(), coverage.Options{
+		SpecDir:        s.cfg.WorkDir,
+		ACFiles:        acFiles,
+		FlakeStorePath: s.cfg.FlakeStorePath,
+		LatestRuns:     latestRuns,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ASY-COV-ERR", err.Error())
+		return
+	}
+
+	s.syncApprovalsFromEvidenceDir()
+	pendingApprovals := 0
+	s.mu.RLock()
+	for _, item := range s.approval {
+		if item.Draft.Status == heal.StatusDraft || item.Draft.Status == heal.StatusDryRunPassed || item.Draft.Status == heal.StatusDryRunFailed {
+			pendingApprovals++
+		}
+	}
+	s.mu.RUnlock()
+
+	type coverageHTTPResponse struct {
+		coverage.Matrix
+		Env              string `json:"env"`
+		PendingApprovals int    `json:"pendingApprovals"`
+		ACFile           string `json:"acFile,omitempty"`
+	}
+	writeJSONResponse(w, http.StatusOK, coverageHTTPResponse{
+		Matrix:           matrix,
+		Env:              s.cfg.EnvName,
+		PendingApprovals: pendingApprovals,
+		ACFile:           acFileParam,
+	})
 }
 
 func (s *Server) resolveSafeWorkPath(p string) (string, bool) {

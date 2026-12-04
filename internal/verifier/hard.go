@@ -26,6 +26,7 @@ type HardOptions struct {
 	URLWait      time.Duration
 	Router       *model.RoleRouter
 	Origin       string
+	DesktopProbe driver.DesktopProbe
 }
 
 // HardVerifier evaluates deterministic Hard assertions against a driver.WebProbe at $0 LLM cost (TSD-MOD-06).
@@ -51,6 +52,11 @@ func NewHardVerifier(probe driver.WebProbe, opts HardOptions) *HardVerifier {
 // EvaluateHard evaluates a single Hard assertion deterministically ($0 LLM).
 func (v *HardVerifier) EvaluateHard(ctx context.Context, a spec.Assertion) (AssertionResult, error) {
 	t0 := time.Now()
+	switch a.Kind {
+	case "desktop_window_exists", "desktop_surface_present", "desktop_notification_text":
+		return v.evalDesktopAssertion(ctx, a, t0)
+	}
+
 	if v.probe == nil {
 		return AssertionResult{
 			AssertionID: a.ID,
@@ -895,4 +901,100 @@ func formatIntSlice(vals []int) string {
 		parts[i] = strconv.Itoa(v)
 	}
 	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func (v *HardVerifier) resolveDesktopProbe() driver.DesktopProbe {
+	if v.opts.DesktopProbe != nil {
+		return v.opts.DesktopProbe
+	}
+	if dp, ok := v.probe.(driver.DesktopProbe); ok {
+		return dp
+	}
+	return nil
+}
+
+func (v *HardVerifier) evalDesktopAssertion(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {
+	dp := v.resolveDesktopProbe()
+	if dp == nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       fmt.Sprintf("assertion %s (%s) requires a DesktopProbe driver", a.ID, a.Kind),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	want := formatExpected(a.Expected)
+	deadline := time.Now().Add(v.opts.PollTimeout)
+	actual := ""
+	var lastErr error
+
+	for {
+		matched := false
+		switch a.Kind {
+		case "desktop_window_exists":
+			ok, err := dp.WindowExists(ctx, want)
+			if err != nil {
+				lastErr = err
+			} else {
+				actual = strconv.FormatBool(ok)
+				lastErr = nil
+				matched = ok
+			}
+		case "desktop_surface_present":
+			ok, err := dp.SurfacePresent(ctx, want)
+			if err != nil {
+				lastErr = err
+			} else {
+				actual = strconv.FormatBool(ok)
+				lastErr = nil
+				matched = ok
+			}
+		case "desktop_notification_text":
+			txt, err := dp.NotificationText(ctx)
+			if err != nil {
+				lastErr = err
+			} else {
+				actual = txt
+				lastErr = nil
+				matched = want == "" || strings.Contains(txt, want)
+			}
+		}
+
+		if matched {
+			return AssertionResult{
+				AssertionID: a.ID,
+				Kind:        a.Kind,
+				Mode:        "hard",
+				Verdict:     VerdictPass,
+				Actual:      actual,
+				Expected:    want,
+				DurationMS:  time.Since(started).Milliseconds(),
+			}, nil
+		}
+
+		if time.Now().After(deadline) {
+			break
+		}
+		if err := sleepWithContext(ctx, v.opts.PollInterval); err != nil {
+			lastErr = err
+			break
+		}
+	}
+
+	res := AssertionResult{
+		AssertionID: a.ID,
+		Kind:        a.Kind,
+		Mode:        "hard",
+		Verdict:     VerdictFail,
+		Actual:      actual,
+		Expected:    want,
+		DurationMS:  time.Since(started).Milliseconds(),
+	}
+	if lastErr != nil {
+		res.Error = lastErr.Error()
+	}
+	return res, nil
 }

@@ -16,10 +16,11 @@ import { StudioWSClient } from './lib/wsClient';
 import type { ApprovalItem, ApproverRole, RunRecord, TestSpec } from './types/assay';
 import { WorkspaceView } from './components/WorkspaceView';
 import { GenerateWizardView } from './components/GenerateWizardView';
+import { CoverageDashboardView } from './components/CoverageDashboardView';
 import { EvidenceTriageView } from './components/EvidenceTriageView';
 import { HealDiffModal } from './components/HealDiffModal';
 
-type ScreenTab = 'workspace' | 'generate' | 'triage' | 'approvals';
+type ScreenTab = 'workspace' | 'generate' | 'coverage' | 'triage' | 'approvals';
 
 export function App() {
   const [screen, setScreen] = useState<ScreenTab>('workspace');
@@ -45,6 +46,7 @@ export function App() {
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: 'info' | 'success' | 'error'; text: string } | null>(null);
+  const [draftAcSeed, setDraftAcSeed] = useState<{ acText: string; storyId?: string } | null>(null);
 
   const wsRef = useRef<StudioWSClient | null>(null);
 
@@ -266,6 +268,13 @@ export function App() {
             </button>
             <button
               type="button"
+              aria-pressed={screen === 'coverage'}
+              onClick={() => setScreen('coverage')}
+            >
+              Coverage &amp; Flakes
+            </button>
+            <button
+              type="button"
               aria-pressed={screen === 'triage'}
               onClick={() => setScreen('triage')}
             >
@@ -331,6 +340,8 @@ export function App() {
 
         {screen === 'generate' && (
           <GenerateWizardView
+            initialAcText={draftAcSeed?.acText}
+            initialStoryId={draftAcSeed?.storyId}
             onOpenCompiledSpec={(nextPath, nextSpec, noticeText) => {
               setSpecPath(nextPath);
               setSpec(nextSpec);
@@ -338,6 +349,24 @@ export function App() {
               setNotice({ kind: 'success', text: noticeText });
               setScreen('workspace');
             }}
+          />
+        )}
+
+        {screen === 'coverage' && (
+          <CoverageDashboardView
+            pendingApprovalsCount={approvals.length}
+            onDraftAC={(entry) => {
+              setDraftAcSeed({
+                acText: `${entry.acId}: ${entry.text}`,
+                storyId: entry.storyId,
+              });
+              setScreen('generate');
+            }}
+            onOpenSpec={(path) => {
+              void handleSelectSpecPath(path);
+              setScreen('workspace');
+            }}
+            onOpenApprovals={() => setScreen('approvals')}
           />
         )}
 

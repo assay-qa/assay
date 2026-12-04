@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { APIError, generateSpec, saveSpecFile } from '../lib/api';
 import { validateSpec } from '../lib/validateSpec';
 import type {
@@ -14,6 +14,8 @@ type PreviewMode = 'plain' | 'json';
 
 interface GenerateWizardViewProps {
   defaultBaseUrl?: string;
+  initialAcText?: string;
+  initialStoryId?: string;
   onOpenCompiledSpec: (path: string, spec: TestSpec, noticeText: string) => void;
 }
 
@@ -25,14 +27,28 @@ function formatLocator(loc?: Locator): string {
   return `${loc.by}=${loc.value ?? ''}`;
 }
 
-export function GenerateWizardView({ defaultBaseUrl = '', onOpenCompiledSpec }: GenerateWizardViewProps) {
+export function GenerateWizardView({
+  defaultBaseUrl = '',
+  initialAcText,
+  initialStoryId,
+  onOpenCompiledSpec,
+}: GenerateWizardViewProps) {
   const [sourceMode, setSourceMode] = useState<SourceMode>('ac_text');
-  const [storyId, setStoryId] = useState('');
+  const [storyId, setStoryId] = useState(initialStoryId ?? '');
   const [targetUrl, setTargetUrl] = useState(defaultBaseUrl);
   const [savePath, setSavePath] = useState('tests/generated-ac.assay.json');
   const [inputText, setInputText] = useState(
-    'AC-1: Valid 20% promo updates cart total\nAC-2: Invalid promo displays inline error',
+    initialAcText || 'AC-1: Valid 20% promo updates cart total\nAC-2: Invalid promo displays inline error',
   );
+
+  useEffect(() => {
+    if (initialAcText) {
+      setInputText(initialAcText);
+    }
+    if (initialStoryId !== undefined) {
+      setStoryId(initialStoryId);
+    }
+  }, [initialAcText, initialStoryId]);
 
   const [acs, setAcs] = useState<ACItem[]>([]);
   const [outlines, setOutlines] = useState<TestOutline[]>([]);

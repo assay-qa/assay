@@ -824,3 +824,68 @@ func TestStudioGenerateEndpointSecurityAndWorkflow(t *testing.T) {
 		t.Fatalf("expected saved disk spec to contain durable locator, got %s", string(savedDisk))
 	}
 }
+
+func TestStudioCoverageEndpointAuthAndMatrix(t *testing.T) {
+	workDir := t.TempDir()
+	acPath := filepath.Join(workDir, "stories.json")
+	if err := os.WriteFile(acPath, []byte(`{"id":"PAY-142","acceptanceCriteria":["AC-1: Promo works","AC-2: Missing test"]}`), 0o600); err != nil {
+		t.Fatalf("write stories.json: %v", err)
+	}
+	specDir := filepath.Join(workDir, "tests")
+	_ = os.MkdirAll(specDir, 0o755)
+	_ = os.WriteFile(filepath.Join(specDir, "promo.assay.json"), []byte(`{
+  "schemaVersion": "assay.test.v1",
+  "id": "tst_promo",
+  "title": "Promo test",
+  "driver": "web",
+  "metadata": { "acRefs": ["PAY-142#AC-1"] },
+  "steps": [{"id":"s1","order":1,"intent":"Open","driverTarget":"web","action":"open","assertions":[{"id":"a1","mode":"hard","kind":"visible","acClauseId":"PAY-142#AC-1"}]}]
+}`), 0o600)
+
+	srv := startTestStudioServer(t, Config{
+		WorkDir:       workDir,
+		DefaultACFile: "stories.json",
+	})
+	srv.RegisterRun(&RunRecord{
+		RunID:         "run_cov_1",
+		TestID:        "tst_promo",
+		RecordedAtUTC: time.Now().UTC().Format(time.RFC3339),
+		Result:        runner.RunResult{RunID: "run_cov_1", TestID: "tst_promo", Passed: true},
+	})
+
+	// 1. Unauthenticated request is rejected with 401.
+	unauthResp, err := newTestHTTPClient().Get(srv.URL() + "/api/v1/coverage")
+	if err != nil {
+		t.Fatalf("unauth GET /api/v1/coverage failed: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without session cookie, got %d", unauthResp.StatusCode)
+	}
+
+	client := newAuthenticatedClient(t, srv)
+
+	// 2. Reject escaping acFile path traversal with 403 ASY-STUDIO-PATH.
+	travResp, err := client.Get(srv.URL() + "/api/v1/coverage?acFile=../secret.json")
+	if err != nil {
+		t.Fatalf("traversal GET failed: %v", err)
+	}
+	_ = travResp.Body.Close()
+	if travResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for escaping acFile, got %d", travResp.StatusCode)
+	}
+
+	// 3. Authenticated request returns coverage matrix correlated with latest runs.
+	okResp, err := client.Get(srv.URL() + "/api/v1/coverage")
+	if err != nil {
+		t.Fatalf("GET /api/v1/coverage failed: %v", err)
+	}
+	body, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 coverage response, got %d (%s)", okResp.StatusCode, string(body))
+	}
+	if !strings.Contains(string(body), `"coveredPassing":1`) || !strings.Contains(string(body), `"uncovered":1`) {
+		t.Fatalf("expected 1 coveredPassing and 1 uncovered, got %s", string(body))
+	}
+}

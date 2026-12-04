@@ -6,6 +6,7 @@ import (
 	"io"
 	"os/exec"
 
+	"github.com/assay-qa/assay/internal/coverage"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
@@ -35,6 +36,8 @@ type Dependencies struct {
 	HealRouter     *model.RoleRouter
 	GenerateRouter *model.RoleRouter
 	EvalRouter     *model.RoleRouter
+	CoverageRouter *model.RoleRouter
+	CoverageSync   coverage.SyncFunc
 	SnapshotSource generate.SnapshotSource
 }
 
@@ -78,11 +81,10 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runGenerate(rest, stdout, stderr, deps)
 	case "eval":
 		return runEval(rest, stdout, stderr, deps)
+	case "coverage":
+		return runCoverage(rest, stdout, stderr, deps)
 	case "studio":
 		return runStudio(rest, stdout, stderr, deps)
-	case "coverage":
-		fmt.Fprintf(stderr, "assay %s: not yet implemented (planned for Sprint 2B)\n", cmd)
-		return ExitConfigOrInfra
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
 		printUsage(stderr)
@@ -118,6 +120,7 @@ Usage:
   assay <command> [flags]
 
 Available Commands:
+  coverage    Compute AC coverage matrix (ROLE-07, acRefs, FlakeStore)
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
   eval        Run the Golden Model Evaluation Harness (Macro-F1, safety gate, cost)
   gc          Prune old local Evidence Bundles while keeping newest runs
@@ -130,8 +133,5 @@ Available Commands:
   validate    Validate one or more *.assay.json specs against assay.test.v1
   version     Print Assay CLI version metadata
   help        Show this help message
-
-Planned Sprint 2B Commands:
-  coverage    Compute AC coverage matrix (ROLE-07 + acRefs)
 `)
 }

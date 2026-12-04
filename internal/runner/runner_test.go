@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -438,4 +440,65 @@ func (c *capturingSoftVerifier) EvaluateSoft(ctx context.Context, a spec.Asserti
 		c.onSoftEv(boundedEvidence)
 	}
 	return c.inner.EvaluateSoft(ctx, a, boundedEvidence)
+}
+
+func TestDeterministicRunnerHybridElectronExampleSpec(t *testing.T) {
+	sp, err := spec.LoadFile(filepath.Join("..", "..", "examples", "hybrid-electron-export.assay.json"))
+	if err != nil {
+		t.Fatalf("LoadFile hybrid-electron example: %v", err)
+	}
+
+	deskDrv := driver.NewDesktopDriver(
+		driver.WithDesktopAXPollInterval(time.Millisecond),
+		driver.WithDesktopProbeTimeout(50*time.Millisecond),
+		driver.WithDesktopCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (driver.CommandOutput, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "session start"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"session_id":"ex_hyb"}}`}, nil
+			case strings.Contains(joined, "launch AcmeNotes --cdp"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"app":"AcmeNotes","cdp":{"port":55123}}}`}, nil
+			case strings.Contains(joined, "list-windows"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"windows":[{"app":"AcmeNotes"}]}}`}, nil
+			case strings.Contains(joined, "list-surfaces"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"surfaces":["window","sheet"]}}`}, nil
+			case strings.Contains(joined, "snapshot") && strings.Contains(joined, "--surface sheet"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"elements":[{"ref":"@f1","role":"textfield","name":"Save As:"},{"ref":"@b1","role":"button","name":"Save"}]}}`}, nil
+			case strings.Contains(joined, "snapshot") && strings.Contains(joined, "--surface notification"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"elements":[{"ref":"@n1","role":"statictext","name":"Exported invoice-test.pdf"}]}}`}, nil
+			case strings.Contains(joined, "snapshot"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"elements":[{"ref":"@w1","role":"window","name":"AcmeNotes"}]}}`}, nil
+			case strings.Contains(joined, "trace show"):
+				return driver.CommandOutput{Stdout: `{"ok":true,"data":{"events":[]}}`}, nil
+			default:
+				return driver.CommandOutput{Stdout: `{"ok":true}`}, nil
+			}
+		}),
+	)
+
+	webDrv := driver.NewBrowserDriver(
+		driver.WithProbeTimeout(50*time.Millisecond),
+		driver.WithCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (driver.CommandOutput, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "snapshot -i") {
+				return driver.CommandOutput{Stdout: `{"success":true,"data":{"snapshot":"- button \"Export PDF\" [ref=e1]"}}`}, nil
+			}
+			return driver.CommandOutput{Stdout: `{"success":true,"data":{}}`}, nil
+		}),
+	)
+
+	bridge := driver.NewHybridElectronBridge(deskDrv, webDrv)
+	ver := verifier.NewHardVerifier(bridge, verifier.HardOptions{
+		PollTimeout:  50 * time.Millisecond,
+		PollInterval: 5 * time.Millisecond,
+	})
+	r := NewDeterministicRunner(bridge, ver, Options{RetryBackoff: time.Millisecond})
+
+	res, err := r.Execute(context.Background(), sp)
+	if err != nil {
+		t.Fatalf("Execute hybrid example spec: %v", err)
+	}
+	if !res.Passed || res.FinalState != StatePassRecord || res.LLMCalls != 0 || res.StepsPassed != 4 || res.StepsTotal != 4 {
+		t.Fatalf("expected deterministic hybrid example pass ($0 LLM), got %+v", res)
+	}
 }

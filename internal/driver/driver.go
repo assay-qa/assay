@@ -16,6 +16,8 @@ const (
 	TargetWeb Target = "web"
 	// TargetDesktop routes commands to agent-desktop (OS AX / UIA / AT-SPI).
 	TargetDesktop Target = "desktop"
+	// TargetHybrid routes steps dynamically across DesktopDriver and BrowserDriver for hybrid-electron specs.
+	TargetHybrid Target = "hybrid-electron"
 )
 
 // RetrySafety mirrors agent-desktop's disposition.retry safety classification (ADR-005).
@@ -59,13 +61,16 @@ type ActionResult struct {
 
 // SessionConfig supplies pre-navigation containment, mocks, and runtime options for a driver session.
 type SessionConfig struct {
-	BaseURL        string             `json:"baseUrl,omitempty"`
-	AllowedDomains []string           `json:"allowedDomains,omitempty"`
-	AuthProfile    string             `json:"authProfile,omitempty"`
-	NetworkMocks   []spec.NetworkMock `json:"networkMocks,omitempty"`
-	Headed         bool               `json:"headed,omitempty"`
-	DefaultTimeout time.Duration      `json:"defaultTimeout,omitempty"`
-	ProbeTimeout   time.Duration      `json:"probeTimeout,omitempty"`
+	BaseURL         string             `json:"baseUrl,omitempty"`
+	AllowedDomains  []string           `json:"allowedDomains,omitempty"`
+	AuthProfile     string             `json:"authProfile,omitempty"`
+	AppName         string             `json:"appName,omitempty"`
+	DesktopArgs     []string           `json:"desktopArgs,omitempty"`
+	CleanupCloseApp bool               `json:"cleanupCloseApp,omitempty"`
+	NetworkMocks    []spec.NetworkMock `json:"networkMocks,omitempty"`
+	Headed          bool               `json:"headed,omitempty"`
+	DefaultTimeout  time.Duration      `json:"defaultTimeout,omitempty"`
+	ProbeTimeout    time.Duration      `json:"probeTimeout,omitempty"`
 }
 
 // NetworkRequest represents a captured browser network request returned by agent-browser.
@@ -129,6 +134,36 @@ type Driver interface {
 type ConfigurableSessionDriver interface {
 	Driver
 	ConfigureSession(cfg SessionConfig)
+}
+
+// MultiTargetDriver is implemented by hybrid drivers (e.g. HybridElectronBridge) that accept multiple step targets.
+type MultiTargetDriver interface {
+	Driver
+	SupportsTarget(target Target) bool
+}
+
+// TraceEvent captures an individual timestamped event from `agent-desktop trace show`.
+type TraceEvent struct {
+	Event   string         `json:"event"`
+	Command string         `json:"command,omitempty"`
+	EpochMS float64        `json:"epochMs"`
+	StepID  string         `json:"stepId,omitempty"`
+	Raw     map[string]any `json:"raw,omitempty"`
+}
+
+// AlignedTraceEvent pairs a desktop trace event with its offset inside an ADR-010 external video recording.
+type AlignedTraceEvent struct {
+	Event         string  `json:"event"`
+	EpochMS       float64 `json:"epochMs"`
+	VideoOffsetMS float64 `json:"videoOffsetMs"`
+	InBounds      bool    `json:"inBounds"`
+}
+
+// DesktopProbe exposes deterministic desktop OS accessibility queries used by the Hard verifier.
+type DesktopProbe interface {
+	WindowExists(ctx context.Context, appOrTitle string) (bool, error)
+	SurfacePresent(ctx context.Context, surface string) (bool, error)
+	NotificationText(ctx context.Context) (string, error)
 }
 
 // WebProbe exposes deterministic browser state queries used by the Hard verifier (TSD-MOD-06).

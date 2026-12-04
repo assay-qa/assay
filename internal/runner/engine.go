@@ -109,8 +109,13 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		return out, nil
 	}
 
+	multiDrv, isMulti := r.driver.(driver.MultiTargetDriver)
 	for _, st := range s.Steps {
-		if st.DriverTarget != string(r.driver.Target()) {
+		compatible := st.DriverTarget == string(r.driver.Target())
+		if isMulti {
+			compatible = multiDrv.SupportsTarget(driver.Target(st.DriverTarget))
+		}
+		if !compatible {
 			out.FinalState = StateAborted
 			out.ErrorCode = "ASY-DRV-POLICY"
 			out.Error = fmt.Sprintf("step %s targets %q, incompatible with %q driver", st.ID, st.DriverTarget, r.driver.Target())
@@ -137,6 +142,9 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		if s.Environment != nil {
 			cfg.AllowedDomains = s.Environment.AllowedDomains
 			cfg.AuthProfile = s.Environment.AuthProfile
+			cfg.AppName = s.Environment.AppName
+			cfg.DesktopArgs = append([]string(nil), s.Environment.DesktopArgs...)
+			cfg.CleanupCloseApp = s.Environment.CleanupCloseApp
 			cfg.NetworkMocks = s.Environment.NetworkMocks
 		}
 		cfgDrv.ConfigureSession(cfg)

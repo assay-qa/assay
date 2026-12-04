@@ -179,6 +179,33 @@ func (b *BrowserDriver) AbortedMockPatterns() []string {
 	return out
 }
 
+// ConnectCDP attaches agent-browser to an already-launched Chromium/Electron DevTools port.
+func (b *BrowserDriver) ConnectCDP(ctx context.Context, sessionID string, port int) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return fmt.Errorf("sessionID must be non-empty")
+	}
+	if port <= 0 {
+		return fmt.Errorf("cdp port must be > 0 (got %d)", port)
+	}
+
+	b.mu.Lock()
+	b.sessionID = sessionID
+	mocks := append([]spec.NetworkMock(nil), b.cfg.NetworkMocks...)
+	allowedDomains := append([]string(nil), b.cfg.AllowedDomains...)
+	timeout := b.cfg.DefaultTimeout
+	b.abortedPatterns = nil
+	b.mu.Unlock()
+
+	res, out, err := b.runCLI(ctx, []string{"connect", strconv.Itoa(port)}, timeout, allowedDomains)
+	if err != nil {
+		return fmt.Errorf("connect cdp port %d (session %q): %w", port, sessionID, err)
+	}
+	if !res.ok(out) {
+		return fmt.Errorf("connect cdp port %d (session %q) failed: %s", port, sessionID, res.errorMessage(out))
+	}
+	return b.registerNetworkMocks(ctx, mocks, timeout)
+}
+
 // OpenSession launches an isolated agent-browser session on about:blank with allowedDomains and networkMocks.
 func (b *BrowserDriver) OpenSession(ctx context.Context, sessionID string) error {
 	if strings.TrimSpace(sessionID) == "" {
@@ -201,7 +228,10 @@ func (b *BrowserDriver) OpenSession(ctx context.Context, sessionID string) error
 	if !res.ok(out) {
 		return fmt.Errorf("open session %q failed: %s", sessionID, res.errorMessage(out))
 	}
+	return b.registerNetworkMocks(ctx, mocks, timeout)
+}
 
+func (b *BrowserDriver) registerNetworkMocks(ctx context.Context, mocks []spec.NetworkMock, timeout time.Duration) error {
 	var aborted []string
 	for _, m := range mocks {
 		routeArgs := []string{"network", "route", m.URLPattern}

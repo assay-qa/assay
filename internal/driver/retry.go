@@ -5,8 +5,9 @@ import "strings"
 // IsMutatingAction returns true for browser actions that mutate application or session state.
 func IsMutatingAction(action string) bool {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "click", "dblclick", "fill", "type", "select", "check", "uncheck", "press",
-		"open", "navigate", "goto", "auth_login", "reload", "back", "forward":
+	case "click", "dblclick", "fill", "type", "set_value", "select", "check", "uncheck", "press",
+		"open", "navigate", "goto", "auth_login", "reload", "back", "forward",
+		"launch", "launch_cdp", "close_app":
 		return true
 	default:
 		return false
@@ -16,6 +17,11 @@ func IsMutatingAction(action string) bool {
 // IsSafeToAutoRetry enforces ADR-005: never blind-retry when outcome is unknown or retry is unsafe/unknown.
 func IsSafeToAutoRetry(d Disposition) bool {
 	return !d.OutcomeUnknown && d.Retry == RetrySafe
+}
+
+// IsRetryBlockedError returns true when ADR-005 forbids automatic retry for a disposition.
+func IsRetryBlockedError(d Disposition) bool {
+	return !IsSafeToAutoRetry(d)
 }
 
 // ClassifyDriverError maps driver exit codes, upstream error text, and timeouts to canonical ASY-* codes and ADR-005 dispositions.

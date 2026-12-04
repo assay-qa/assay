@@ -29,7 +29,10 @@ const SafeParallelCap = 4
 
 // RunConfig carries per-spec runtime options passed to RunnerFactory.
 type RunConfig struct {
+	Env            string
 	BaseURL        string
+	AllowedDomains []string
+	ActionPolicy   *driver.ActionPolicy
 	Headed         bool
 	Timeout        time.Duration
 	SessionID      string
@@ -67,7 +70,10 @@ type RunReport struct {
 func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	envName := fs.String("env", "", "Target execution environment (e.g. staging, preview, production)")
 	baseURL := fs.String("base-url", "", "Override base URL ({{BASE_URL}}) for specs")
+	allowedDomainsFlag := fs.String("allowed-domains", "", "Comma-separated domain allowlist (required for --env production)")
+	actionPolicyFlag := fs.String("action-policy", "", "Action policy preset (read-only, production) or JSON file path")
 	headed := fs.Bool("headed", false, "Run browser in headed mode")
 	timeoutMS := fs.Int("timeout", 25000, "Default per-step timeout in milliseconds")
 	session := fs.String("session", "", "Session ID prefix for browser isolation")
@@ -96,28 +102,55 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--base-url <url>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--pr-summary <path>] [--ac-file <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--env <name>] [--base-url <url>] [--allowed-domains <domains>] [--action-policy <preset-or-path>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--pr-summary <path>] [--ac-file <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
+	}
+
+	resolvedEnv := strings.TrimSpace(*envName)
+	parsedPolicy, polErr := driver.ParseActionPolicy(*actionPolicyFlag)
+	if polErr != nil {
+		if *jsonOut {
+			rep := RunReport{
+				AllPassed: false,
+				ValidationErrors: []ValidateFileResult{{
+					Valid:  false,
+					Code:   driver.ErrCodeDriverPolicy,
+					Errors: []spec.ValidationError{{Path: "/actionPolicy", Message: polErr.Error()}},
+				}},
+			}
+			_ = writeJSON(stdout, rep)
+		}
+		fmt.Fprintln(stderr, polErr.Error())
+		return ExitConfigOrInfra
+	}
+
+	cliAllowedDomains := driver.NormalizeAllowedDomains([]string{*allowedDomainsFlag})
+	if driver.IsProductionEnv(resolvedEnv) {
+		if len(cliAllowedDomains) == 0 {
+			msg := fmt.Sprintf("%s: --env production requires a non-empty --allowed-domains allowlist", driver.ErrCodeDriverPolicy)
+			if *jsonOut {
+				rep := RunReport{
+					AllPassed: false,
+					ValidationErrors: []ValidateFileResult{{
+						Valid:  false,
+						Code:   driver.ErrCodeDriverPolicy,
+						Errors: []spec.ValidationError{{Path: "/allowedDomains", Message: msg}},
+					}},
+				}
+				_ = writeJSON(stdout, rep)
+			}
+			fmt.Fprintln(stderr, msg)
+			return ExitConfigOrInfra
+		}
+		if parsedPolicy == nil {
+			parsedPolicy = driver.ProductionReadOnlyPolicy()
+		}
 	}
 
 	files, err := expandSpecPaths(patterns)
 	if err != nil {
 		fmt.Fprintf(stderr, "expand spec paths: %v\n", err)
 		return ExitConfigOrInfra
-	}
-
-	var browserBin string
-	if deps.RunnerFactory == nil {
-		resolved, lookErr := deps.LookPath("agent-browser")
-		if lookErr != nil || resolved == "" {
-			if *jsonOut {
-				rep := RunReport{AllPassed: false}
-				_ = writeJSON(stdout, rep)
-			}
-			fmt.Fprintln(stderr, "missing required driver: agent-browser not found on PATH (install: npm install -g agent-browser)")
-			return ExitConfigOrInfra
-		}
-		browserBin = resolved
 	}
 
 	type loadedSpec struct {
@@ -148,6 +181,18 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			})
 			continue
 		}
+		if driver.IsProductionEnv(resolvedEnv) && (s.Metadata == nil || !s.Metadata.ReadOnlySafe) {
+			valErrs = append(valErrs, ValidateFileResult{
+				File:  path,
+				Valid: false,
+				Code:  driver.ErrCodeDriverPolicy,
+				Errors: []spec.ValidationError{{
+					Path:    "/metadata/readOnlySafe",
+					Message: fmt.Sprintf("production environment requires metadata.readOnlySafe=true (spec %s)", s.ID),
+				}},
+			})
+			continue
+		}
 		loaded = append(loaded, loadedSpec{path: path, spec: s})
 	}
 
@@ -168,6 +213,20 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			}
 		}
 		return ExitConfigOrInfra
+	}
+
+	var browserBin string
+	if deps.RunnerFactory == nil {
+		resolved, lookErr := deps.LookPath("agent-browser")
+		if lookErr != nil || resolved == "" {
+			if *jsonOut {
+				rep := RunReport{AllPassed: false}
+				_ = writeJSON(stdout, rep)
+			}
+			fmt.Fprintln(stderr, "missing required driver: agent-browser not found on PATH (install: npm install -g agent-browser)")
+			return ExitConfigOrInfra
+		}
+		browserBin = resolved
 	}
 
 	started := time.Now()
@@ -215,7 +274,10 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		item := loaded[idx]
 		sid := buildSessionIDWithStamp(*session, runStamp, idx, len(loaded))
 		cfg := RunConfig{
+			Env:            resolvedEnv,
 			BaseURL:        trimmedBaseURL,
+			AllowedDomains: append([]string(nil), cliAllowedDomains...),
+			ActionPolicy:   parsedPolicy,
 			Headed:         *headed,
 			Timeout:        stepTimeout,
 			SessionID:      sid,
@@ -556,9 +618,13 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 
 	if trimmedPRSummary != "" {
+		summaryEnv := resolvedEnv
+		if summaryEnv == "" {
+			summaryEnv = strings.TrimSpace(os.Getenv("ASSAY_ENV"))
+		}
 		opts := PRSummaryOptions{
 			BaseURL:              strings.TrimSpace(*baseURL),
-			Env:                  strings.TrimSpace(os.Getenv("ASSAY_ENV")),
+			Env:                  summaryEnv,
 			EvidenceArtifactName: strings.TrimSpace(os.Getenv("ASSAY_EVIDENCE_ARTIFACT_NAME")),
 			Coverage:             covMatrixPtr,
 		}
@@ -645,7 +711,10 @@ func defaultBrowserRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 	r := runner.NewDeterministicRunner(drv, ver, runner.Options{
 		SessionID:      cfg.SessionID,
 		SpecFile:       cfg.SpecFile,
+		Env:            cfg.Env,
 		BaseURL:        cfg.BaseURL,
+		AllowedDomains: cfg.AllowedDomains,
+		ActionPolicy:   cfg.ActionPolicy,
 		Headed:         cfg.Headed,
 		SkipSoft:       cfg.SkipSoft,
 		StrictSoft:     cfg.StrictSoft,

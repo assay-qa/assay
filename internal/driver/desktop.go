@@ -176,6 +176,11 @@ func (d *DesktopDriver) OpenSession(ctx context.Context, sessionID string) error
 	}
 
 	d.mu.Lock()
+	cfg := d.cfg
+	if pErr := ValidateSessionContainment(cfg); pErr != nil {
+		d.mu.Unlock()
+		return pErr
+	}
 	d.sessionID = sessionID
 	d.activeSurface = ""
 	d.videoMeta = DesktopVideoMetadata{}
@@ -338,6 +343,17 @@ func (d *DesktopDriver) ExecuteStep(ctx context.Context, step spec.Step) (Action
 		}, nil
 	}
 
+	if pErr := ValidateStepPolicy(cfg, TargetDesktop, step); pErr != nil {
+		return ActionResult{
+			OK:          false,
+			ErrorCode:   ErrCodeDriverPolicy,
+			ErrorMsg:    pErr.Message,
+			Disposition: Disposition{Delivery: "rejected", Retry: RetryUnsafe},
+			Data:        map[string]any{"upstreamCode": "POLICY_DENIED"},
+			DurationMS:  time.Since(t0).Milliseconds(),
+		}, nil
+	}
+
 	stepTimeout := cfg.DefaultTimeout
 	if step.TimeoutMS > 0 {
 		stepTimeout = time.Duration(step.TimeoutMS) * time.Millisecond
@@ -407,6 +423,8 @@ func (d *DesktopDriver) ExecuteStep(ctx context.Context, step spec.Step) (Action
 		return d.execTargetCommand(ctx, act, step, surface, stepTimeout, t0)
 	case "set_value", "fill", "type":
 		return d.execSetValue(ctx, act, step, surface, stepTimeout, t0)
+	case "press", "hotkey", "shortcut":
+		return d.execShortcutCommand(ctx, step, surface, stepTimeout, t0)
 	case "wait":
 		return d.execWait(ctx, step, surface, stepTimeout, t0)
 	case "close_app":
@@ -999,6 +1017,44 @@ func (d *DesktopDriver) execSetValue(ctx context.Context, act string, step spec.
 	}
 
 	return failRes, nil
+}
+
+func (d *DesktopDriver) execShortcutCommand(ctx context.Context, step spec.Step, surface string, timeout time.Duration, started time.Time) (ActionResult, error) {
+	if step.Input == nil || strings.TrimSpace(step.Input.Value) == "" {
+		return ActionResult{
+			OK:          false,
+			ErrorCode:   "ASY-SCHEMA-001",
+			ErrorMsg:    fmt.Sprintf("step %s action %q requires input.value shortcut keys", step.ID, step.Action),
+			Disposition: Disposition{Delivery: "not_delivered", Retry: RetryUnsafe},
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	keys := strings.TrimSpace(step.Input.Value)
+	args := []string{"press", keys}
+	if surface != "" {
+		args = append(args, "--surface", surface)
+	}
+	env, dataMap, out, cliErr := d.runCLI(ctx, args, timeout)
+	if cliErr != nil {
+		code, disp := ClassifyDriverError(step.Action, out.ExitCode, cliErr.Error(), out.TimedOut)
+		return ActionResult{
+			OK:          false,
+			ErrorCode:   code,
+			ErrorMsg:    cliErr.Error(),
+			Disposition: disp,
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+	if !env.isOK(out) {
+		return d.failureActionResult(step.Action, env, out, started), nil
+	}
+	return ActionResult{
+		OK:          true,
+		Disposition: parseDesktopDisposition(env, dataMap, step.Action, out, true),
+		Data:        dataMap,
+		DurationMS:  time.Since(started).Milliseconds(),
+	}, nil
 }
 
 func (d *DesktopDriver) execWait(ctx context.Context, step spec.Step, surface string, timeout time.Duration, started time.Time) (ActionResult, error) {

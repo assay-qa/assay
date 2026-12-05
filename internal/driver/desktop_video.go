@@ -60,15 +60,22 @@ type DesktopVideoMetadata struct {
 	DurationMS   float64 `json:"durationMs,omitempty"`
 }
 
+// DesktopEvidenceSnapshot bundles ADR-010 desktop trace events, video-aligned offsets, and video metadata.
+type DesktopEvidenceSnapshot struct {
+	TraceEvents  []TraceEvent         `json:"traceEvents,omitempty"`
+	AlignedTrace []AlignedTraceEvent  `json:"alignedTrace,omitempty"`
+	Video        DesktopVideoMetadata `json:"video"`
+}
+
 // DesktopVideoRecorder manages optional ADR-010 ffmpeg screen capture synchronized with `agent-desktop trace show`.
 type DesktopVideoRecorder struct {
 	mu           sync.Mutex
 	cfg          DesktopVideoConfig
 	proc         VideoProcess
+	pipe         io.ReadCloser
 	spawnEpochMS float64
 	pts0EpochMS  float64
 	lastOutUS    int64
-	stopDrain    chan struct{}
 	drainDone    chan struct{}
 	active       bool
 }
@@ -188,23 +195,23 @@ func (r *DesktopVideoRecorder) Start(ctx context.Context) (DesktopVideoMetadata,
 		return DesktopVideoMetadata{}, fmt.Errorf("spawn ffmpeg desktop recorder: %w", err)
 	}
 
-	stopDrain := make(chan struct{})
-	drainDone := make(chan struct{})
+	pipe := proc.StdoutPipe()
+	var drainDone chan struct{}
+	if pipe != nil {
+		drainDone = make(chan struct{})
+	}
 	r.mu.Lock()
 	r.proc = proc
+	r.pipe = pipe
 	r.spawnEpochMS = spawnMS
 	r.pts0EpochMS = spawnMS
 	r.lastOutUS = 0
-	r.stopDrain = stopDrain
 	r.drainDone = drainDone
 	r.active = true
 	r.mu.Unlock()
 
-	pipe := proc.StdoutPipe()
 	if pipe != nil {
-		go r.consumeProgress(pipe, stopDrain, drainDone)
-	} else {
-		close(drainDone)
+		go r.consumeProgress(pipe, drainDone)
 	}
 
 	return DesktopVideoMetadata{
@@ -225,12 +232,13 @@ func (r *DesktopVideoRecorder) Stop(ctx context.Context) (DesktopVideoMetadata, 
 		return DesktopVideoMetadata{Available: false}, nil
 	}
 	proc := r.proc
+	pipe := r.pipe
 	cfg := r.cfg
 	spawnMS := r.spawnEpochMS
-	stopDrain := r.stopDrain
 	drainDone := r.drainDone
 	r.active = false
 	r.proc = nil
+	r.pipe = nil
 	r.mu.Unlock()
 
 	_ = proc.SignalInterrupt()
@@ -252,10 +260,18 @@ func (r *DesktopVideoRecorder) Stop(ctx context.Context) (DesktopVideoMetadata, 
 		_ = proc.Terminate()
 	}
 
-	close(stopDrain)
-	select {
-	case <-drainDone:
-	case <-time.After(1 * time.Second):
+	if drainDone != nil {
+		select {
+		case <-drainDone:
+		case <-time.After(1 * time.Second):
+			if pipe != nil {
+				_ = pipe.Close()
+			}
+			select {
+			case <-drainDone:
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
 	}
 
 	stopMS := float64(cfg.Now().UnixNano()) / 1e6
@@ -288,17 +304,12 @@ func (r *DesktopVideoRecorder) Stop(ctx context.Context) (DesktopVideoMetadata, 
 	}, nil
 }
 
-func (r *DesktopVideoRecorder) consumeProgress(rc io.ReadCloser, stopCh <-chan struct{}, doneCh chan<- struct{}) {
+func (r *DesktopVideoRecorder) consumeProgress(rc io.ReadCloser, doneCh chan<- struct{}) {
 	defer close(doneCh)
 	defer rc.Close()
 
 	scanner := bufio.NewScanner(rc)
 	for scanner.Scan() {
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
 		line := strings.TrimSpace(scanner.Text())
 		if strings.HasPrefix(line, "out_time_us=") {
 			rawVal := strings.TrimPrefix(line, "out_time_us=")

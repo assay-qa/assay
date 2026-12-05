@@ -168,6 +168,12 @@ type DesktopProbe interface {
 	NotificationText(ctx context.Context) (string, error)
 }
 
+// DesktopPropertyProbe extends DesktopProbe with element property queries (`desktop_prop`, TSD §5).
+type DesktopPropertyProbe interface {
+	DesktopProbe
+	DesktopProperty(ctx context.Context, target spec.Target, property string) (string, error)
+}
+
 // WebProbe exposes deterministic browser state queries used by the Hard verifier (TSD-MOD-06).
 type WebProbe interface {
 	CurrentURL(ctx context.Context) (string, error)

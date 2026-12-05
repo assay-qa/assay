@@ -20,6 +20,23 @@
     "consolePath": { "type": "string" },
     "pageErrorsPath": { "type": "string" },
     "desktopTracePath": { "type": "string" },
+    "desktopVideo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["available"],
+      "properties": {
+        "available": { "type": "boolean" },
+        "warning": { "type": "string" },
+        "codec": { "type": "string" },
+        "framerate": { "type": "integer", "minimum": 0 },
+        "spawnEpochMs": { "type": "number", "minimum": 0 },
+        "pts0EpochMs": { "type": "number", "minimum": 0 },
+        "stopEpochMs": { "type": "number", "minimum": 0 },
+        "durationMs": { "type": "number", "minimum": 0 },
+        "alignedEventsCount": { "type": "integer", "minimum": 0 },
+        "inBoundsEventsCount": { "type": "integer", "minimum": 0 }
+      }
+    },
     "redactionSummary": {
       "type": "object",
       "additionalProperties": false,

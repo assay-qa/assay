@@ -94,6 +94,7 @@ type DesktopDriver struct {
 	axPollInterval time.Duration
 	videoRecorder  *DesktopVideoRecorder
 	videoMeta      DesktopVideoMetadata
+	videoStopped   bool
 	alignedTrace   []AlignedTraceEvent
 	lastTrace      []TraceEvent
 }
@@ -184,6 +185,7 @@ func (d *DesktopDriver) OpenSession(ctx context.Context, sessionID string) error
 	d.sessionID = sessionID
 	d.activeSurface = ""
 	d.videoMeta = DesktopVideoMetadata{}
+	d.videoStopped = false
 	d.alignedTrace = nil
 	d.lastTrace = nil
 	timeout := d.cfg.DefaultTimeout
@@ -249,17 +251,23 @@ func (d *DesktopDriver) CloseSession(ctx context.Context, sessionID string) erro
 		}
 	}
 
-	if rec != nil && videoMeta.Available {
+	if rec != nil && videoMeta.Available && !d.videoStopped {
 		finalMeta, sErr := rec.Stop(ctx)
 		if sErr != nil {
 			recordErr(fmt.Errorf("stop desktop video recorder: %w", sErr))
 		} else {
 			d.mu.Lock()
 			d.videoMeta = finalMeta
+			d.videoStopped = true
 			events := append([]TraceEvent(nil), d.lastTrace...)
 			d.alignedTrace = AlignTraceEvents(events, finalMeta, defaultTraceAlignToleranceMS)
 			d.mu.Unlock()
 		}
+	} else if d.videoStopped && videoMeta.Available {
+		d.mu.Lock()
+		events := append([]TraceEvent(nil), d.lastTrace...)
+		d.alignedTrace = AlignTraceEvents(events, d.videoMeta, defaultTraceAlignToleranceMS)
+		d.mu.Unlock()
 	}
 
 	if activeSession != "" {
@@ -600,6 +608,243 @@ func (d *DesktopDriver) SurfacePresent(ctx context.Context, surface string) (boo
 		return true, nil
 	}
 	return strings.Contains(strings.ToLower(out.Stdout), needle), nil
+}
+
+// CompactSnapshot captures the current desktop AX tree for evidence collection.
+func (d *DesktopDriver) CompactSnapshot(ctx context.Context) (string, error) {
+	return d.Snapshot(ctx)
+}
+
+// StartDesktopVideo starts ADR-010 external ffmpeg desktop video capture if not already active.
+func (d *DesktopDriver) StartDesktopVideo(ctx context.Context, videoPath string) (DesktopVideoMetadata, error) {
+	d.mu.Lock()
+	if d.videoMeta.Available && !d.videoStopped {
+		meta := d.videoMeta
+		d.mu.Unlock()
+		return meta, nil
+	}
+	rec := d.videoRecorder
+	if rec == nil {
+		rec = NewDesktopVideoRecorder(DesktopVideoConfig{OutputPath: videoPath})
+		d.videoRecorder = rec
+	}
+	d.videoStopped = false
+	d.mu.Unlock()
+
+	meta, err := rec.Start(ctx)
+	if err != nil {
+		return DesktopVideoMetadata{}, err
+	}
+	d.mu.Lock()
+	d.videoMeta = meta
+	d.mu.Unlock()
+	return meta, nil
+}
+
+// CollectDesktopEvidence gathers `agent-desktop trace show` events BEFORE stopping external video (ADR-010).
+func (d *DesktopDriver) CollectDesktopEvidence(ctx context.Context) (DesktopEvidenceSnapshot, error) {
+	d.mu.RLock()
+	activeSession := d.sessionID
+	rec := d.videoRecorder
+	videoMeta := d.videoMeta
+	stopped := d.videoStopped
+	existingTrace := append([]TraceEvent(nil), d.lastTrace...)
+	d.mu.RUnlock()
+
+	events := existingTrace
+	var traceErr error
+	if activeSession != "" {
+		if fetched, err := d.TraceShow(ctx, defaultTraceShowLimit); err == nil {
+			events = fetched
+			d.mu.Lock()
+			d.lastTrace = events
+			d.mu.Unlock()
+		} else {
+			traceErr = err
+		}
+	}
+
+	if rec != nil && videoMeta.Available && !stopped {
+		finalMeta, sErr := rec.Stop(ctx)
+		if sErr != nil {
+			if traceErr == nil {
+				traceErr = sErr
+			}
+		} else {
+			videoMeta = finalMeta
+			d.mu.Lock()
+			d.videoMeta = finalMeta
+			d.videoStopped = true
+			d.mu.Unlock()
+		}
+	}
+
+	var aligned []AlignedTraceEvent
+	if videoMeta.Available && len(events) > 0 {
+		aligned = AlignTraceEvents(events, videoMeta, defaultTraceAlignToleranceMS)
+		d.mu.Lock()
+		d.alignedTrace = aligned
+		d.mu.Unlock()
+	}
+
+	return DesktopEvidenceSnapshot{
+		TraceEvents:  events,
+		AlignedTrace: aligned,
+		Video:        videoMeta,
+	}, traceErr
+}
+
+// DesktopScreenshot captures a PNG screenshot of the active desktop window or display.
+func (d *DesktopDriver) DesktopScreenshot(ctx context.Context, path string) error {
+	d.mu.RLock()
+	activeApp := d.activeApp
+	timeout := d.cfg.DefaultTimeout
+	d.mu.RUnlock()
+
+	args := []string{"screenshot", path}
+	if activeApp != "" {
+		args = append(args, "--app", activeApp)
+	}
+	env, _, out, err := d.runCLI(ctx, args, timeout)
+	if err != nil {
+		return err
+	}
+	if !env.isOK(out) {
+		return fmt.Errorf("desktop screenshot failed: %s", env.errorMessage(out))
+	}
+	return nil
+}
+
+// DesktopProperty queries a deterministic element property (`is --property` or `get <prop>`) on the active desktop surface.
+func (d *DesktopDriver) DesktopProperty(ctx context.Context, target spec.Target, property string) (string, error) {
+	prop := strings.ToLower(strings.TrimSpace(property))
+	if prop == "" {
+		return "", fmt.Errorf("desktop_prop requires a non-empty property name")
+	}
+
+	d.mu.RLock()
+	surface := d.activeSurface
+	timeout := d.cfg.ProbeTimeout
+	d.mu.RUnlock()
+
+	_, nodes, err := d.SnapshotWithSurface(ctx, surface)
+	if err != nil {
+		return "", err
+	}
+	ref, _, _, attempts := resolveDesktopTarget(nodes, target)
+	if ref == "" {
+		return "", fmt.Errorf("desktop element not found across %d locators", len(attempts))
+	}
+
+	switch prop {
+	case "visible", "enabled", "checked", "focused", "expanded", "selected":
+		args := []string{"is", ref, "--property", prop}
+		if surface != "" {
+			args = append(args, "--surface", surface)
+		}
+		env, dataMap, out, cliErr := d.runCLI(ctx, args, timeout)
+		if cliErr != nil {
+			return "", cliErr
+		}
+		if !env.isOK(out) {
+			return "", fmt.Errorf("desktop property %q check failed: %s", prop, env.errorMessage(out))
+		}
+		if b, ok := parseDesktopBoolFromData(dataMap, prop, out.Stdout); ok {
+			return strconv.FormatBool(b), nil
+		}
+		return "", fmt.Errorf("desktop property %q did not return a boolean value", prop)
+	default:
+		args := []string{"get", prop, ref}
+		if surface != "" {
+			args = append(args, "--surface", surface)
+		}
+		env, dataMap, out, cliErr := d.runCLI(ctx, args, timeout)
+		if cliErr == nil && env.isOK(out) {
+			if val := extractDesktopPropString(dataMap, prop, out.Stdout); val != "" {
+				return val, nil
+			}
+		}
+		if node, ok := findDesktopNodeByRef(nodes, ref); ok {
+			switch prop {
+			case "name", "title":
+				if node.Name != "" {
+					return node.Name, nil
+				}
+			case "value", "text":
+				if node.Value != "" {
+					return node.Value, nil
+				}
+				if node.Name != "" {
+					return node.Name, nil
+				}
+			case "role":
+				if node.Role != "" {
+					return node.Role, nil
+				}
+			case "native_id":
+				if node.NativeID != "" {
+					return node.NativeID, nil
+				}
+			}
+		}
+		if cliErr != nil {
+			return "", cliErr
+		}
+		if !env.isOK(out) {
+			return "", fmt.Errorf("desktop property %q get failed: %s", prop, env.errorMessage(out))
+		}
+		return "", nil
+	}
+}
+
+func parseDesktopBoolFromData(dataMap map[string]any, prop, stdout string) (bool, bool) {
+	for _, k := range []string{"value", prop, "result", "is"} {
+		if dataMap == nil {
+			break
+		}
+		raw, exists := dataMap[k]
+		if !exists || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case bool:
+			return v, true
+		case string:
+			if parsed, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+				return parsed, true
+			}
+		}
+	}
+	trimmed := strings.TrimSpace(strings.ToLower(stdout))
+	if trimmed == "true" {
+		return true, true
+	}
+	if trimmed == "false" {
+		return false, true
+	}
+	return false, false
+}
+
+func extractDesktopPropString(dataMap map[string]any, prop, stdout string) string {
+	for _, k := range []string{prop, "value", "text", "result", "name"} {
+		if val := stringFromData(dataMap, k); val != "" {
+			return val
+		}
+	}
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed != "" && !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		return trimmed
+	}
+	return ""
+}
+
+func findDesktopNodeByRef(nodes []desktopNode, ref string) (desktopNode, bool) {
+	for _, n := range nodes {
+		if n.Ref == ref {
+			return n, true
+		}
+	}
+	return desktopNode{}, false
 }
 
 // NotificationText inspects OS/app notification text from the notification surface or current skeleton snapshot.

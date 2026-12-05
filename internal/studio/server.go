@@ -23,6 +23,7 @@ import (
 
 // RunConfig carries per-spec execution parameters passed from Studio to RunnerFactory.
 type RunConfig struct {
+	Driver      string
 	BaseURL     string
 	Headed      bool
 	Timeout     time.Duration

@@ -98,19 +98,9 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	triager := triage.NewTriager(triageRouter)
 	healer := heal.NewHealer(healRouter)
 
-	needsRunner := *dryRun || *applyApproved
-	var browserBin string
-	if needsRunner && deps.RunnerFactory == nil {
-		resolved, lookErr := deps.LookPath("agent-browser")
-		if lookErr != nil || resolved == "" {
-			fmt.Fprintln(stderr, "heal: missing required driver agent-browser for dry-run replay")
-			return ExitConfigOrInfra
-		}
-		browserBin = resolved
-	}
 	factory := deps.RunnerFactory
 	if factory == nil {
-		factory = defaultBrowserRunnerFactory
+		factory = defaultRunnerFactory
 	}
 
 	stepTimeout := time.Duration(*timeoutMS) * time.Millisecond
@@ -264,14 +254,13 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		}
 
 		if *applyApproved {
-			r, rErr := buildDryRunRunner(factory, RunConfig{
-				BaseURL:       baseURL,
-				Headed:        *headed,
-				Timeout:       stepTimeout,
-				SessionID:     fmt.Sprintf("assay_heal_%d_%d", time.Now().UnixNano(), idx+1),
-				SpecFile:      specPath,
-				SkipSoft:      true,
-				BrowserBinary: browserBin,
+			r, rErr := buildHealDryRunRunner(deps, factory, origSpec.Driver, RunConfig{
+				Driver:    origSpec.Driver,
+				BaseURL:   baseURL,
+				Headed:    *headed,
+				Timeout:   stepTimeout,
+				SessionID: fmt.Sprintf("assay_heal_%d_%d", time.Now().UnixNano(), idx+1),
+				SpecFile:  specPath,
 			})
 			if rErr != nil {
 				fmt.Fprintf(stderr, "heal: construct dry-run runner: %v\n", rErr)
@@ -321,14 +310,13 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				escalate(ExitConfigOrInfra)
 			} else {
 				curDraft.UnifiedDiff = diff
-				r, rErr := buildDryRunRunner(factory, RunConfig{
-					BaseURL:       baseURL,
-					Headed:        *headed,
-					Timeout:       stepTimeout,
-					SessionID:     fmt.Sprintf("assay_heal_dry_%d_%d", time.Now().UnixNano(), idx+1),
-					SpecFile:      specPath,
-					SkipSoft:      true,
-					BrowserBinary: browserBin,
+				r, rErr := buildHealDryRunRunner(deps, factory, origSpec.Driver, RunConfig{
+					Driver:    origSpec.Driver,
+					BaseURL:   baseURL,
+					Headed:    *headed,
+					Timeout:   stepTimeout,
+					SessionID: fmt.Sprintf("assay_heal_dry_%d_%d", time.Now().UnixNano(), idx+1),
+					SpecFile:  specPath,
 				})
 				if rErr != nil {
 					fmt.Fprintf(stderr, "heal: construct dry-run runner: %v\n", rErr)
@@ -377,6 +365,19 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		}
 	}
 	return exitCode
+}
+
+func buildHealDryRunRunner(deps Dependencies, factory RunnerFactory, drvKind string, cfg RunConfig) (runner.Runner, error) {
+	if deps.RunnerFactory == nil {
+		needsWeb, needsDesktop := driverRequirements(drvKind)
+		browserBin, desktopBin, err := resolveDriverBinaries(deps.LookPath, needsWeb, needsDesktop)
+		if err != nil {
+			return nil, err
+		}
+		cfg.BrowserBinary = browserBin
+		cfg.DesktopBinary = desktopBin
+	}
+	return buildDryRunRunner(factory, cfg)
 }
 
 func buildDryRunRunner(factory RunnerFactory, cfg RunConfig) (runner.Runner, error) {

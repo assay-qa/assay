@@ -53,7 +53,7 @@ func NewHardVerifier(probe driver.WebProbe, opts HardOptions) *HardVerifier {
 func (v *HardVerifier) EvaluateHard(ctx context.Context, a spec.Assertion) (AssertionResult, error) {
 	t0 := time.Now()
 	switch a.Kind {
-	case "desktop_window_exists", "desktop_surface_present", "desktop_notification_text":
+	case "desktop_window_exists", "desktop_surface_present", "desktop_notification_text", "desktop_prop":
 		return v.evalDesktopAssertion(ctx, a, t0)
 	}
 
@@ -925,6 +925,9 @@ func (v *HardVerifier) evalDesktopAssertion(ctx context.Context, a spec.Assertio
 			DurationMS:  time.Since(started).Milliseconds(),
 		}, nil
 	}
+	if a.Kind == "desktop_prop" {
+		return v.evalDesktopProp(ctx, dp, a, started)
+	}
 
 	want := formatExpected(a.Expected)
 	deadline := time.Now().Add(v.opts.PollTimeout)
@@ -997,4 +1000,144 @@ func (v *HardVerifier) evalDesktopAssertion(ctx context.Context, a spec.Assertio
 		res.Error = lastErr.Error()
 	}
 	return res, nil
+}
+
+func (v *HardVerifier) evalDesktopProp(ctx context.Context, dp driver.DesktopProbe, a spec.Assertion, started time.Time) (AssertionResult, error) {
+	if a.Target == nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       fmt.Sprintf("assertion %s (desktop_prop) requires target", a.ID),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+	propProbe, ok := dp.(driver.DesktopPropertyProbe)
+	if !ok {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       fmt.Sprintf("assertion %s (desktop_prop) requires a driver implementing DesktopPropertyProbe", a.ID),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	propName, wantVal, containsMode, parseErr := parseDesktopPropParams(a)
+	if parseErr != nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Expected:    formatExpected(a.Expected),
+			Error:       parseErr.Error(),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	deadline := time.Now().Add(v.opts.PollTimeout)
+	actual := ""
+	var lastErr error
+
+	for {
+		val, err := propProbe.DesktopProperty(ctx, *a.Target, propName)
+		if err == nil {
+			actual = strings.TrimSpace(val)
+			lastErr = nil
+			if matchDesktopPropValue(actual, wantVal, containsMode) {
+				return AssertionResult{
+					AssertionID: a.ID,
+					Kind:        a.Kind,
+					Mode:        "hard",
+					Verdict:     VerdictPass,
+					Actual:      actual,
+					Expected:    fmt.Sprintf("%s=%s", propName, wantVal),
+					DurationMS:  time.Since(started).Milliseconds(),
+				}, nil
+			}
+		} else {
+			lastErr = err
+		}
+
+		if time.Now().After(deadline) {
+			break
+		}
+		if err := sleepWithContext(ctx, v.opts.PollInterval); err != nil {
+			lastErr = err
+			break
+		}
+	}
+
+	res := AssertionResult{
+		AssertionID: a.ID,
+		Kind:        a.Kind,
+		Mode:        "hard",
+		Verdict:     VerdictFail,
+		Actual:      actual,
+		Expected:    fmt.Sprintf("%s=%s", propName, wantVal),
+		DurationMS:  time.Since(started).Milliseconds(),
+	}
+	if lastErr != nil {
+		res.Error = lastErr.Error()
+	}
+	return res, nil
+}
+
+func parseDesktopPropParams(a spec.Assertion) (propName, wantVal string, containsMode bool, err error) {
+	propName = strings.TrimSpace(a.Method)
+	if propName == "" {
+		propName = strings.TrimSpace(a.URLFilter)
+	}
+
+	switch val := a.Expected.(type) {
+	case map[string]any:
+		for _, k := range []string{"property", "prop", "name"} {
+			if raw, ok := val[k]; ok {
+				if s := strings.TrimSpace(formatExpected(raw)); s != "" {
+					propName = s
+					break
+				}
+			}
+		}
+		if raw, ok := val["contains"]; ok {
+			containsMode = true
+			wantVal = formatExpected(raw)
+		} else {
+			for _, k := range []string{"value", "expected"} {
+				if raw, ok := val[k]; ok {
+					wantVal = formatExpected(raw)
+					break
+				}
+			}
+		}
+	case string:
+		if propName == "" {
+			if k, v, hasEq := strings.Cut(val, "="); hasEq {
+				propName = strings.TrimSpace(k)
+				wantVal = strings.TrimSpace(v)
+			}
+		} else {
+			wantVal = strings.TrimSpace(val)
+		}
+	default:
+		wantVal = formatExpected(a.Expected)
+	}
+
+	if propName == "" {
+		return "", "", false, fmt.Errorf("desktop_prop requires property name (expected.property, expected=\"prop=val\", or method)")
+	}
+	return propName, wantVal, containsMode, nil
+}
+
+func matchDesktopPropValue(actual, want string, containsMode bool) bool {
+	if containsMode {
+		return strings.Contains(actual, want)
+	}
+	if strings.EqualFold(want, "true") || strings.EqualFold(want, "false") {
+		return strings.EqualFold(actual, want)
+	}
+	return actual == want
 }

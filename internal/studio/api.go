@@ -626,16 +626,35 @@ func (a tapSnapshotAdapter) CaptureSnapshot(ctx context.Context, _ string) (stri
 func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		generate.Request
-		SavePath string `json:"savePath,omitempty"`
+		SavePath   string   `json:"savePath,omitempty"`
+		ImagePaths []string `json:"imagePaths,omitempty"`
 	}
-	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 12<<20))
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", err.Error())
+		writeJSONError(w, http.StatusBadRequest, generate.ErrCodeInvalidImage, err.Error())
 		return
 	}
 	if err := json.Unmarshal(rawBody, &body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", "invalid generate request JSON")
 		return
+	}
+
+	for _, imgPath := range body.ImagePaths {
+		trimmed := strings.TrimSpace(imgPath)
+		if trimmed == "" {
+			continue
+		}
+		resolvedImg, ok := s.resolveSafeWorkPath(trimmed)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "ASY-STUDIO-PATH", "imagePath escapes workspace directory")
+			return
+		}
+		att, imgErr := model.LoadImageAttachment(resolvedImg, filepath.Base(resolvedImg), false)
+		if imgErr != nil {
+			writeJSONError(w, http.StatusBadRequest, generate.ErrCodeInvalidImage, imgErr.Error())
+			return
+		}
+		body.Images = append(body.Images, att)
 	}
 
 	savePath := strings.TrimSpace(body.SavePath)
@@ -668,7 +687,7 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		var gErr *generate.Error
 		if errors.As(genErr, &gErr) {
 			status := http.StatusUnprocessableEntity
-			if gErr.Code == generate.ErrCodeEmptyInput {
+			if gErr.Code == generate.ErrCodeEmptyInput || gErr.Code == generate.ErrCodeInvalidImage {
 				status = http.StatusBadRequest
 			}
 			writeJSONError(w, status, gErr.Code, gErr.Message)

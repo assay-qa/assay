@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -29,6 +30,10 @@ type EvidenceRecorder interface {
 	BeforeStep(ctx context.Context, step spec.Step)
 	AfterStep(ctx context.Context, step spec.Step, passed bool)
 	Finalize(ctx context.Context, passed bool) (*evidence.Manifest, string, error)
+}
+
+type visualArtifactCapturer interface {
+	CaptureVisualSoftArtifacts(ctx context.Context, step spec.Step) (beforePath, afterPath string, redactionVerified bool)
 }
 
 // Options configures a DeterministicRunner execution.
@@ -252,7 +257,7 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		if rec != nil {
 			rec.BeforeStep(ctx, step)
 		}
-		stepRes, nextState, err := r.executeOneStep(ctx, s, step, maxRetries, &consecutiveTimeouts)
+		stepRes, nextState, err := r.executeOneStep(ctx, s, step, maxRetries, &consecutiveTimeouts, rec)
 		if rec != nil {
 			rec.AfterStep(ctx, step, stepRes.Passed && !stepRes.NeedsReview && err == nil)
 		}
@@ -347,6 +352,7 @@ func (r *DeterministicRunner) executeOneStep(
 	step spec.Step,
 	maxRetries int,
 	consecutiveTimeouts *int,
+	rec EvidenceRecorder,
 ) (StepResult, State, error) {
 	t0 := time.Now()
 	stepRes := StepResult{
@@ -481,11 +487,29 @@ func (r *DeterministicRunner) executeOneStep(
 	if len(softAssertions) > 0 && !r.opts.SkipSoft {
 		stepRes.State = StateJudgeSoft
 		boundedSnap, _ := r.driver.Snapshot(ctx)
+		boundedEvidence := boundedSnap
+		if capturer, ok := rec.(visualArtifactCapturer); ok && hasVisualSoftAssertion(softAssertions) {
+			if beforePath, afterPath, verified := capturer.CaptureVisualSoftArtifacts(ctx, step); verified && (beforePath != "" || afterPath != "") {
+				envMap := map[string]any{
+					"snapshot_current":  boundedSnap,
+					"redactionVerified": verified,
+				}
+				if beforePath != "" {
+					envMap["beforePath"] = beforePath
+				}
+				if afterPath != "" {
+					envMap["afterPath"] = afterPath
+				}
+				if raw, mErr := json.Marshal(envMap); mErr == nil {
+					boundedEvidence = string(raw)
+				}
+			}
+		}
 		stepNeedsReview := false
 		firstReviewErr := ""
 
 		for _, sa := range softAssertions {
-			aRes, evalErr := r.verifier.EvaluateSoft(ctx, sa, boundedSnap)
+			aRes, evalErr := r.verifier.EvaluateSoft(ctx, sa, boundedEvidence)
 			stepRes.Assertions = append(stepRes.Assertions, aRes)
 			if evalErr != nil {
 				stepRes.State = StateFailRecord
@@ -568,6 +592,16 @@ func splitAssertions(all []spec.Assertion) (hard []spec.Assertion, soft []spec.A
 		}
 	}
 	return hard, soft
+}
+
+func hasVisualSoftAssertion(assertions []spec.Assertion) bool {
+	for _, a := range assertions {
+		switch strings.ToLower(strings.TrimSpace(a.Kind)) {
+		case "visual_judge", "visual_diff", "soft_visual", "layout_check", "composite_soft", "visual_and_semantic", "soft_composite":
+			return true
+		}
+	}
+	return false
 }
 
 func firstFailedAssertionError(results []verifier.AssertionResult) string {

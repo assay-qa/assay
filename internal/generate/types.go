@@ -8,12 +8,15 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/spec"
 )
 
 const (
-	// ErrCodeEmptyInput indicates generation was invoked without AC text, PR diff, or outlines.
+	// ErrCodeEmptyInput indicates generation was invoked without AC text, PR diff, images, or outlines.
 	ErrCodeEmptyInput = "ASY-VAL-001"
+	// ErrCodeInvalidImage indicates an attached design/screenshot image failed validation.
+	ErrCodeInvalidImage = "ASY-IMG-INVALID"
 	// ErrCodeEphemeralLocator indicates a locator chain relied on an unresolved ephemeral @eN ref.
 	ErrCodeEphemeralLocator = "ASY-GEN-EPHEMERAL"
 	// ErrCodeInvalidSpec indicates the compiled TestSpec failed static assay.test.v1 validation.
@@ -135,19 +138,20 @@ type TestOutline struct {
 
 // Request supplies inputs for ROLE-01 drafting and ROLE-02 compilation.
 type Request struct {
-	ACText        string         `json:"acText,omitempty"`
-	StoryID       string         `json:"storyId,omitempty"`
-	PRDiff        string         `json:"prDiff,omitempty"`
-	SourceKind    string         `json:"sourceKind,omitempty"`
-	URL           string         `json:"url,omitempty"`
-	Driver        string         `json:"driver,omitempty"`
-	SpecID        string         `json:"specId,omitempty"`
-	Title         string         `json:"title,omitempty"`
-	SelectedACIDs []string       `json:"selectedAcIds,omitempty"`
-	Outlines      []TestOutline  `json:"outlines,omitempty"`
-	DraftOnly     bool           `json:"draftOnly,omitempty"`
-	RawSnapshot   string         `json:"rawSnapshot,omitempty"`
-	SnapshotNodes []SnapshotNode `json:"snapshotNodes,omitempty"`
+	ACText        string                  `json:"acText,omitempty"`
+	StoryID       string                  `json:"storyId,omitempty"`
+	PRDiff        string                  `json:"prDiff,omitempty"`
+	SourceKind    string                  `json:"sourceKind,omitempty"`
+	URL           string                  `json:"url,omitempty"`
+	Driver        string                  `json:"driver,omitempty"`
+	SpecID        string                  `json:"specId,omitempty"`
+	Title         string                  `json:"title,omitempty"`
+	SelectedACIDs []string                `json:"selectedAcIds,omitempty"`
+	Outlines      []TestOutline           `json:"outlines,omitempty"`
+	DraftOnly     bool                    `json:"draftOnly,omitempty"`
+	RawSnapshot   string                  `json:"rawSnapshot,omitempty"`
+	SnapshotNodes []SnapshotNode          `json:"snapshotNodes,omitempty"`
+	Images        []model.ImageAttachment `json:"images,omitempty"`
 }
 
 // StepCompilationMeta captures ROLE-02 provenance and safety metadata for a compiled step.

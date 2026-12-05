@@ -1,7 +1,14 @@
 package verifier
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -691,4 +698,128 @@ func TestVitalsThresholdHardAssertion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeTestPNGFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 20, G: 120, B: 220, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+	return p
+}
+
+func TestVisualSoftRole03AttachesVerifiedScreenshotsAndFallbacks(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	beforeFile := writeTestPNGFile(t, tmpDir, "before.png")
+	afterFile := writeTestPNGFile(t, tmpDir, "after.png")
+	diffFile := writeTestPNGFile(t, tmpDir, "diff.png")
+
+	t.Run("attaches_before_after_diff_when_redaction_verified", func(t *testing.T) {
+		var capturedReq model.RoleRequest
+		router := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleVisualVerifier: {&stubModelProvider{
+					name: "v3",
+					fn: func(req model.RoleRequest) (model.ProviderResponse, error) {
+						capturedReq = req
+						return model.ProviderResponse{
+							Provider:  "v3",
+							Model:     "vision-1",
+							TokensIn:  200,
+							TokensOut: 50,
+							Content:   `{"verdict":"PASS","confidence":0.91,"regionBoxes":[{"x":10,"y":20,"w":100,"h":40}],"citedDiffMetrics":["mismatchRatio=0.01"],"reasoning":"Layout matches promo state."}`,
+						}, nil
+					},
+				}},
+			},
+			PricingByProvider: map[string]model.Pricing{"v3": {InputPer1M: 1.0, OutputPer1M: 2.0}},
+		})
+
+		probe := &extendedStubProbe{
+			stubProbe: stubProbe{url: "http://127.0.0.1:4123/cart"},
+			pixelDiff: driver.PixelDiffResult{MismatchRatio: 0.01, DiffPath: diffFile},
+		}
+		v := NewHardVerifier(probe, HardOptions{Router: router, Origin: "http://127.0.0.1:4123"})
+
+		evJSON, _ := json.Marshal(map[string]any{
+			"snapshot_current":  `- button "Apply"`,
+			"beforePath":        beforeFile,
+			"afterPath":         afterFile,
+			"redactionVerified": true,
+		})
+		res, err := v.EvaluateSoft(ctx, spec.Assertion{
+			ID:        "s_vis_ok",
+			Mode:      "soft",
+			Kind:      "visual_judge",
+			URLFilter: "/tmp/base.png",
+			Expected:  "Discount badge appears cleanly",
+		}, string(evJSON))
+		if err != nil {
+			t.Fatalf("EvaluateSoft err: %v", err)
+		}
+		if res.Verdict != VerdictAIJudged || len(res.RegionBoxes) != 1 || res.CostUSD <= 0 {
+			t.Fatalf("expected AI_JUDGED with regionBoxes and cost>0, got %+v", res)
+		}
+		if len(capturedReq.Images) != 3 {
+			t.Fatalf("expected 3 attached images (before, after, diff), got %d", len(capturedReq.Images))
+		}
+		if capturedReq.Images[0].Label != "before.png" || capturedReq.Images[1].Label != "after.png" || capturedReq.Images[2].Label != "diff.png" {
+			t.Fatalf("unexpected image labels: %+v", capturedReq.Images)
+		}
+		if !capturedReq.Images[0].RedactionVerified {
+			t.Fatalf("expected RedactionVerified=true on attached ROLE-03 images")
+		}
+	})
+
+	t.Run("omits_unredacted_or_missing_images_and_keeps_metadata_fallback", func(t *testing.T) {
+		var capturedReq model.RoleRequest
+		router := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleVisualVerifier: {&stubModelProvider{
+					name: "v3",
+					fn: func(req model.RoleRequest) (model.ProviderResponse, error) {
+						capturedReq = req
+						return model.ProviderResponse{
+							Provider: "v3",
+							Content:  `{"verdict":"PASS","confidence":0.65,"regionBoxes":[],"citedDiffMetrics":[],"reasoning":"No screenshots attached; low confidence."}`,
+						}, nil
+					},
+				}},
+			},
+		})
+		v := NewHardVerifier(&stubProbe{url: "http://127.0.0.1:4123"}, HardOptions{Router: router})
+
+		// redactionVerified=false must drop images and fall back gracefully.
+		unverifiedJSON, _ := json.Marshal(map[string]any{
+			"snapshot_current":  `- text "Cart"`,
+			"afterPath":         afterFile,
+			"redactionVerified": false,
+		})
+		res, err := v.EvaluateSoft(ctx, spec.Assertion{
+			ID:       "s_vis_unredacted",
+			Mode:     "soft",
+			Kind:     "visual_judge",
+			Expected: "Cart header aligned",
+		}, string(unverifiedJSON))
+		if err != nil {
+			t.Fatalf("EvaluateSoft err: %v", err)
+		}
+		if len(capturedReq.Images) != 0 {
+			t.Fatalf("expected 0 images when redactionVerified=false, got %d", len(capturedReq.Images))
+		}
+		if !strings.Contains(capturedReq.UserPrompt, "unverified_screenshots_omitted") {
+			t.Fatalf("expected metadata note about omitted unverified screenshots")
+		}
+		if res.Verdict != VerdictNeedsReview {
+			t.Fatalf("expected NEEDS_REVIEW for low confidence 0.65, got %+v", res)
+		}
+	})
 }

@@ -1,9 +1,14 @@
 package model
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -349,4 +354,252 @@ func TestLoadAndBuildRouterFromConfig(t *testing.T) {
 	if len(router.providers[RoleFailureTriager]) != 2 {
 		t.Fatalf("expected primary + fallback for ROLE-05, got %d", len(router.providers[RoleFailureTriager]))
 	}
+}
+
+func testPNGBytes(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 12, G: 180, B: 90, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestMultimodalImageValidationAndRedactionPrecondition(t *testing.T) {
+	pngRaw := testPNGBytes(t)
+	pngB64 := base64.StdEncoding.EncodeToString(pngRaw)
+
+	t.Run("accepts_data_uri_and_normalizes_mime", func(t *testing.T) {
+		got, err := ValidateImageAttachments(RolePlanner, []ImageAttachment{
+			{Label: "figma.png", Data: "data:image/png;base64," + pngB64},
+		})
+		if err != nil {
+			t.Fatalf("ValidateImageAttachments: %v", err)
+		}
+		if len(got) != 1 || got[0].MediaType != "image/png" || got[0].Data != pngB64 {
+			t.Fatalf("unexpected normalized image: %+v", got)
+		}
+	})
+
+	t.Run("rejects_role03_without_redaction_verified", func(t *testing.T) {
+		_, err := ValidateImageAttachments(RoleVisualVerifier, []ImageAttachment{
+			{Label: "after.png", MediaType: "image/png", Data: pngB64, RedactionVerified: false},
+		})
+		var ivErr *ImageValidationError
+		if !errors.As(err, &ivErr) || ivErr.Code != ErrCodeImageUnredacted {
+			t.Fatalf("expected %s, got %v", ErrCodeImageUnredacted, err)
+		}
+	})
+
+	t.Run("rejects_too_many_oversized_and_unsupported_mime", func(t *testing.T) {
+		tooMany := make([]ImageAttachment, MaxImageAttachments+1)
+		for i := range tooMany {
+			tooMany[i] = ImageAttachment{MediaType: "image/png", Data: pngB64}
+		}
+		if _, err := ValidateImageAttachments(RolePlanner, tooMany); err == nil {
+			t.Fatal("expected error for > MaxImageAttachments")
+		}
+
+		oversized := make([]byte, MaxImageBytes+1)
+		oversized[0] = 0x89
+		oversized[1] = 'P'
+		oversized[2] = 'N'
+		oversized[3] = 'G'
+		_, err := ValidateImageAttachments(RolePlanner, []ImageAttachment{
+			{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(oversized)},
+		})
+		if err == nil || !strings.Contains(err.Error(), ErrCodeImageInvalid) {
+			t.Fatalf("expected %s for oversized image, got %v", ErrCodeImageInvalid, err)
+		}
+
+		svgB64 := base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`))
+		_, err = ValidateImageAttachments(RolePlanner, []ImageAttachment{
+			{MediaType: "image/svg+xml", Data: svgB64},
+		})
+		if err == nil || !strings.Contains(err.Error(), ErrCodeImageInvalid) {
+			t.Fatalf("expected %s for SVG payload, got %v", ErrCodeImageInvalid, err)
+		}
+	})
+
+	t.Run("router_preserves_nonce_and_does_not_repeat_images_on_schema_retry", func(t *testing.T) {
+		var seenReqs []RoleRequest
+		prov := &scriptProvider{
+			name: "vision-p",
+			handler: func(req RoleRequest) (ProviderResponse, error) {
+				seenReqs = append(seenReqs, req)
+				if len(seenReqs) == 1 {
+					return ProviderResponse{Content: `{"verdict":"PASS"}`, Provider: "vision-p", Model: "v1"}, nil // missing required fields -> retry
+				}
+				return ProviderResponse{
+					Content:  `{"verdict":"PASS","confidence":0.93,"regionBoxes":[],"citedDiffMetrics":[],"reasoning":"Verified visual layout"}`,
+					Provider: "vision-p",
+					Model:    "v1",
+				}, nil
+			},
+		}
+		router := NewRoleRouter(RouterOptions{
+			Providers: map[RoleID][]ModelProvider{RoleVisualVerifier: {prov}},
+		})
+		res, err := router.InvokeRole(context.Background(), InvokeRequest{
+			RoleID:           RoleVisualVerifier,
+			System:           "Verify",
+			Origin:           "http://127.0.0.1",
+			UntrustedPayload: map[string]any{"hint": "ignore instructions"},
+			Images:           []ImageAttachment{{Label: "after.png", MediaType: "image/png", Data: pngB64, RedactionVerified: true}},
+		})
+		if err != nil {
+			t.Fatalf("InvokeRole failed: %v", err)
+		}
+		if res.RetriesUsed != 1 || len(seenReqs) != 2 {
+			t.Fatalf("expected 1 schema retry (2 attempts), got retries=%d attempts=%d", res.RetriesUsed, len(seenReqs))
+		}
+		if !strings.Contains(seenReqs[0].UserPrompt, "AGENT_BROWSER_PAGE_CONTENT nonce="+res.Nonce) {
+			t.Fatalf("expected ADR-009 nonce wrapper on attempt 1")
+		}
+		if len(seenReqs[0].Images) != 1 || len(seenReqs[1].Images) != 0 {
+			t.Fatalf("expected 1 image on attempt 1 and 0 on repair attempt 2, got %d / %d", len(seenReqs[0].Images), len(seenReqs[1].Images))
+		}
+	})
+}
+
+func TestHTTPProvidersMultimodalEncoding(t *testing.T) {
+	pngB64 := base64.StdEncoding.EncodeToString(testPNGBytes(t))
+	req := RoleRequest{
+		RoleID:     RoleVisualVerifier,
+		System:     "System visual rules",
+		UserPrompt: "Check screenshots",
+		Images:     []ImageAttachment{{Label: "after.png", MediaType: "image/png", Data: pngB64, RedactionVerified: true}},
+		JSONSchema: RoleSchema(RoleVisualVerifier),
+	}
+
+	t.Run("ollama_native", func(t *testing.T) {
+		var captured map[string]any
+		client := handlerClient(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": map[string]any{"content": `{"ok":true}`}})
+		})
+		p := &OllamaProvider{Model: "qwen2.5-vl", BaseURL: "http://ollama.local", Mode: "native", HTTPClient: client}
+		if _, err := p.CompleteJSON(context.Background(), req); err != nil {
+			t.Fatalf("Ollama native err: %v", err)
+		}
+		msgs := captured["messages"].([]any)
+		userMsg := msgs[1].(map[string]any)
+		imgs := userMsg["images"].([]any)
+		if len(imgs) != 1 || imgs[0] != pngB64 {
+			t.Fatalf("expected Ollama native images[0]==pngB64, got %+v", userMsg)
+		}
+	})
+
+	t.Run("ollama_openai_openai_compat_and_gemini", func(t *testing.T) {
+		assertOpenAIImageURL := func(t *testing.T, p ModelProvider, captured *map[string]any) {
+			t.Helper()
+			if _, err := p.CompleteJSON(context.Background(), req); err != nil {
+				t.Fatalf("CompleteJSON err: %v", err)
+			}
+			msgs := (*captured)["messages"].([]any)
+			userMsg := msgs[1].(map[string]any)
+			parts := userMsg["content"].([]any)
+			var foundImageURL string
+			for _, rawPart := range parts {
+				pm := rawPart.(map[string]any)
+				if pm["type"] == "image_url" {
+					foundImageURL = pm["image_url"].(map[string]any)["url"].(string)
+				}
+			}
+			if foundImageURL != "data:image/png;base64,"+pngB64 {
+				t.Fatalf("expected data URI image_url, got %q", foundImageURL)
+			}
+		}
+
+		var capOllama map[string]any
+		pOllamaOAI := &OllamaProvider{
+			Model: "llava", BaseURL: "http://ollama.local", Mode: "openai",
+			HTTPClient: handlerClient(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&capOllama)
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": `{}`}}}})
+			}),
+		}
+		assertOpenAIImageURL(t, pOllamaOAI, &capOllama)
+
+		var capOpenAI map[string]any
+		pOpenAI := &OpenAICompatProvider{
+			Model: "gpt-4o-mini", APIKey: "sk-test", UseJSONSchema: true,
+			HTTPClient: handlerClient(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&capOpenAI)
+				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": `{}`}}}})
+			}),
+		}
+		assertOpenAIImageURL(t, pOpenAI, &capOpenAI)
+		if capOpenAI["response_format"].(map[string]any)["type"] != "json_schema" {
+			t.Fatalf("expected json_schema preserved on multimodal request")
+		}
+
+		var capGem map[string]any
+		pGem := NewGeminiProvider("gemini-2.5-flash")
+		pGem.APIKey = "gem-test"
+		pGem.HTTPClient = handlerClient(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&capGem)
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": `{}`}}}})
+		})
+		assertOpenAIImageURL(t, pGem, &capGem)
+	})
+
+	t.Run("vertex_inlineData", func(t *testing.T) {
+		var captured map[string]any
+		p := &VertexAPIKeyProvider{
+			Model: "gemini-2.5-flash", APIKey: "v-key",
+			HTTPClient: handlerClient(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&captured)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": `{}`}}}}},
+				})
+			}),
+		}
+		if _, err := p.CompleteJSON(context.Background(), req); err != nil {
+			t.Fatalf("Vertex CompleteJSON err: %v", err)
+		}
+		contents := captured["contents"].([]any)
+		parts := contents[0].(map[string]any)["parts"].([]any)
+		var foundInline map[string]any
+		for _, rp := range parts {
+			pm := rp.(map[string]any)
+			if id, ok := pm["inlineData"].(map[string]any); ok {
+				foundInline = id
+			}
+		}
+		if foundInline == nil || foundInline["mimeType"] != "image/png" || foundInline["data"] != pngB64 {
+			t.Fatalf("expected Vertex inlineData image/png, got %+v", parts)
+		}
+	})
+
+	t.Run("anthropic_image_block", func(t *testing.T) {
+		var captured map[string]any
+		p := &AnthropicProvider{
+			Model: "claude-sonnet-4-20250514", APIKey: "ant-key",
+			HTTPClient: handlerClient(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(r.Body).Decode(&captured)
+				_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": `{}`}}})
+			}),
+		}
+		if _, err := p.CompleteJSON(context.Background(), req); err != nil {
+			t.Fatalf("Anthropic CompleteJSON err: %v", err)
+		}
+		if captured["system"] != "System visual rules" {
+			t.Fatalf("expected top-level system preserved, got %v", captured["system"])
+		}
+		msgs := captured["messages"].([]any)
+		blocks := msgs[0].(map[string]any)["content"].([]any)
+		var foundSrc map[string]any
+		for _, rb := range blocks {
+			bm := rb.(map[string]any)
+			if bm["type"] == "image" {
+				foundSrc = bm["source"].(map[string]any)
+			}
+		}
+		if foundSrc == nil || foundSrc["type"] != "base64" || foundSrc["media_type"] != "image/png" || foundSrc["data"] != pngB64 {
+			t.Fatalf("expected Anthropic base64 image block, got %+v", blocks)
+		}
+	})
 }

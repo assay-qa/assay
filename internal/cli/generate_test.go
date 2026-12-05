@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,13 +17,15 @@ import (
 )
 
 type cliGenProvider struct {
-	name    string
-	content string
+	name     string
+	content  string
+	requests []model.RoleRequest
 }
 
 func (p *cliGenProvider) Name() string { return p.name }
 
-func (p *cliGenProvider) CompleteJSON(context.Context, model.RoleRequest) (model.ProviderResponse, error) {
+func (p *cliGenProvider) CompleteJSON(_ context.Context, req model.RoleRequest) (model.ProviderResponse, error) {
+	p.requests = append(p.requests, req)
 	return model.ProviderResponse{
 		Provider:  p.name,
 		Model:     "gen-test",
@@ -111,5 +116,53 @@ func TestGenerateCLIMissingInputReturnsExitConfig(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), generate.ErrCodeEmptyInput) {
 		t.Fatalf("expected %s in stderr, got %q", generate.ErrCodeEmptyInput, errBuf.String())
+	}
+}
+
+func TestGenerateCLIWithImageFlagAndInvalidRejection(t *testing.T) {
+	tmpDir := t.TempDir()
+	pngPath := filepath.Join(tmpDir, "figma-frame.png")
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	if err := os.WriteFile(pngPath, pngBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+
+	planner := &cliGenProvider{
+		name:    "cli-vision-planner",
+		content: `{"outlines":[{"title":"Figma Flow","acRefs":["AC-1"],"steps":[{"intent":"Click Submit button","action":"click","targetHint":"Submit"}]}]}`,
+	}
+	router := model.NewRoleRouter(model.RouterOptions{
+		Providers: map[model.RoleID][]model.ModelProvider{model.RolePlanner: {planner}},
+	})
+
+	var out, errBuf bytes.Buffer
+	code := ExecuteWithDeps([]string{
+		"generate",
+		"--ac", "AC-1: Verify Figma button renders",
+		"--image", pngPath,
+		"--draft-only",
+		"--json",
+	}, &out, &errBuf, Dependencies{GenerateRouter: router})
+	if code != ExitOK {
+		t.Fatalf("expected exit 0 with --image, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(planner.requests) != 1 || len(planner.requests[0].Images) != 1 || planner.requests[0].Images[0].Label != "figma-frame.png" {
+		t.Fatalf("expected planner to receive figma-frame.png attachment, got %+v", planner.requests)
+	}
+
+	badPath := filepath.Join(tmpDir, "not-an-image.txt")
+	if err := os.WriteFile(badPath, []byte("plain text not png"), 0o600); err != nil {
+		t.Fatalf("write bad file: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = ExecuteWithDeps([]string{"generate", "--ac", "AC-1: x", "--image", badPath}, &out, &errBuf, Dependencies{})
+	if code != ExitConfigOrInfra || !strings.Contains(errBuf.String(), model.ErrCodeImageInvalid) {
+		t.Fatalf("expected exit %d with %s for non-image file, got code=%d stderr=%s", ExitConfigOrInfra, model.ErrCodeImageInvalid, code, errBuf.String())
 	}
 }

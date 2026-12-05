@@ -340,6 +340,59 @@ describe('GenerateWizardView (SCR-02)', () => {
 
     vi.unstubAllGlobals();
   });
+
+  it('attaches Figma/design PNG files to POST /api/v1/generate, allows removal, and rejects unsupported types', async () => {
+    let seenBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        seenBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              acs: [{ id: 'AC-1', text: 'Match mockup' }],
+              outlines: [{ title: 'Mockup check', acRefs: ['AC-1'], steps: [{ intent: 'Click button', action: 'click' }] }],
+              plannerSource: 'role-01',
+              costUsd: 0.001,
+            }),
+        };
+      }),
+    );
+
+    render(<GenerateWizardView onOpenCompiledSpec={vi.fn()} />);
+
+    const input = screen.getByLabelText('Attach Figma or design images') as HTMLInputElement;
+
+    // 1. Reject unsupported file type cleanly.
+    const badFile = new File(['<svg></svg>'], 'bad.svg', { type: 'image/svg+xml' });
+    fireEvent.change(input, { target: { files: [badFile] } });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unsupported image type');
+
+    // 2. Attach two PNG files and remove one before submitting.
+    const png1 = new File([new Uint8Array([137, 80, 78, 71])], 'frame-a.png', { type: 'image/png' });
+    const png2 = new File([new Uint8Array([137, 80, 78, 71])], 'frame-b.png', { type: 'image/png' });
+    fireEvent.change(input, { target: { files: [png1, png2] } });
+
+    await screen.findByText('frame-a.png');
+    await screen.findByText('frame-b.png');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove frame-a.png' }));
+    expect(screen.queryByText('frame-a.png')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Draft Outlines (ROLE-01)' }));
+    await vi.waitFor(() => {
+      expect(seenBody).not.toBeNull();
+    });
+    const imgs = seenBody!.images as Array<{ label?: string; mediaType: string; data: string }>;
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].label).toBe('frame-b.png');
+    expect(imgs[0].mediaType).toBe('image/png');
+    expect(imgs[0].data.length).toBeGreaterThan(0);
+
+    vi.unstubAllGlobals();
+  });
 });
 
 describe('CoverageDashboardView (SCR-05)', () => {

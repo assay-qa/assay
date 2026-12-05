@@ -21,6 +21,7 @@ type InvokeRequest struct {
 	System           string
 	Origin           string
 	UntrustedPayload any
+	Images           []ImageAttachment
 	UserInstruction  string
 	ValidEvidenceIDs map[string]bool
 	JSONSchema       json.RawMessage
@@ -100,6 +101,11 @@ func (r *RoleRouter) Invocations() []InvocationRecord {
 // InvokeRole wraps untrusted evidence with ADR-009 nonces, enforces ASY-COST-CAP pre-flight,
 // validates output against schemas/roles.v1.json (with 1x ASY-MOD-SCHEMA repair retry), and fails over across providers.
 func (r *RoleRouter) InvokeRole(ctx context.Context, req InvokeRequest) (InvokeResult, error) {
+	validatedImages, err := ValidateImageAttachments(req.RoleID, req.Images)
+	if err != nil {
+		return InvokeResult{}, err
+	}
+
 	if err := r.checkBudgetPreflight(req.RoleID); err != nil {
 		return InvokeResult{}, err
 	}
@@ -142,16 +148,21 @@ func (r *RoleRouter) InvokeRole(ctx context.Context, req InvokeRequest) (InvokeR
 	for _, prov := range chain {
 		messages := []ChatMessage{
 			{Role: "system", Content: req.System},
-			{Role: "user", Content: userPrompt},
+			{Role: "user", Content: userPrompt, Images: validatedImages},
 		}
 
 		retriesUsed := 0
 		for attempt := 0; attempt < 2; attempt++ {
+			var reqImages []ImageAttachment
+			if attempt == 0 {
+				reqImages = validatedImages
+			}
 			pReq := RoleRequest{
 				RoleID:      req.RoleID,
 				System:      req.System,
 				UserPrompt:  userPrompt,
 				Messages:    messages,
+				Images:      reqImages,
 				JSONSchema:  schema,
 				MaxTokens:   maxTok,
 				Temperature: req.Temperature,

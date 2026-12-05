@@ -164,13 +164,18 @@ func (c *Collector) BeforeStep(ctx context.Context, step spec.Step) {
 	if step.Target != nil && step.Input != nil && (step.Input.IsSecret || step.Input.SecretRef != "") {
 		c.secretTargets = append(c.secretTargets, *step.Target)
 	}
-	if c.opts.Driver == nil {
+	if c.opts.Driver == nil && c.opts.DesktopDriver == nil {
 		return
 	}
 	stepDir := filepath.Join(c.stepsDir, safeStepDirName(step.ID))
 	_ = os.MkdirAll(stepDir, 0o755)
-	if snap, err := c.opts.Driver.CompactSnapshot(ctx); err == nil && snap != "" {
-		_ = writeFileAtomic(filepath.Join(stepDir, "snapshot-before.txt"), []byte(snap+"\n"), 0o600)
+	if c.opts.Driver != nil {
+		if snap, err := c.opts.Driver.CompactSnapshot(ctx); err == nil && snap != "" {
+			_ = writeFileAtomic(filepath.Join(stepDir, "snapshot-before.txt"), []byte(snap+"\n"), 0o600)
+		}
+	}
+	if stepHasVisualSoftAssertion(step) {
+		_ = c.captureMaskedScreenshot(ctx, filepath.Join(stepDir, "before.png"), false)
 	}
 }
 
@@ -210,36 +215,91 @@ func (c *Collector) AfterStep(ctx context.Context, step spec.Step, passed bool) 
 		}
 
 		if !passed {
-			rawShot := filepath.Join(stepDir, "screenshot-raw.png")
 			maskedShot := filepath.Join(stepDir, "screenshot-fail.png")
-			if err := c.opts.Driver.Screenshot(ctx, rawShot, true); err == nil {
-				boxes := c.collectSecretBoxes(ctx)
-				masked, mErr := c.customScrubber.MaskScreenshot(ctx, rawShot, maskedShot, boxes)
-				_ = os.Remove(rawShot)
-				if mErr == nil {
-					c.boxesMaskedCount += masked
-					offset.ScreenshotPath = filepath.ToSlash(filepath.Join("steps", stepDirName, "screenshot-fail.png"))
-				} else {
-					c.warnings = append(c.warnings, mErr.Error())
-				}
+			if err := c.captureMaskedScreenshot(ctx, maskedShot, true); err == nil {
+				offset.ScreenshotPath = filepath.ToSlash(filepath.Join("steps", stepDirName, "screenshot-fail.png"))
 			}
 		}
 	} else if !passed && c.opts.DesktopDriver != nil {
-		rawShot := filepath.Join(stepDir, "screenshot-raw.png")
 		maskedShot := filepath.Join(stepDir, "screenshot-fail.png")
-		if err := c.opts.DesktopDriver.DesktopScreenshot(ctx, rawShot); err == nil {
-			masked, mErr := c.customScrubber.MaskScreenshot(ctx, rawShot, maskedShot, nil)
-			_ = os.Remove(rawShot)
-			if mErr == nil {
-				c.boxesMaskedCount += masked
-				offset.ScreenshotPath = filepath.ToSlash(filepath.Join("steps", stepDirName, "screenshot-fail.png"))
-			} else {
-				c.warnings = append(c.warnings, mErr.Error())
-			}
+		if err := c.captureMaskedScreenshot(ctx, maskedShot, false); err == nil {
+			offset.ScreenshotPath = filepath.ToSlash(filepath.Join("steps", stepDirName, "screenshot-fail.png"))
 		}
 	}
 
 	c.manifest.StepOffsets = append(c.manifest.StepOffsets, offset)
+}
+
+// CaptureVisualSoftArtifacts captures a masked post-action screenshot (after.png) and returns
+// verified before/after screenshot paths for ROLE-03 visual soft assertions.
+func (c *Collector) CaptureVisualSoftArtifacts(ctx context.Context, step spec.Step) (beforePath, afterPath string, redactionVerified bool) {
+	if c.runDir == "" || !stepHasVisualSoftAssertion(step) {
+		return "", "", false
+	}
+	stepDir := filepath.Join(c.stepsDir, safeStepDirName(step.ID))
+	if err := os.MkdirAll(stepDir, 0o755); err != nil {
+		return "", "", false
+	}
+
+	beforeCandidate := filepath.Join(stepDir, "before.png")
+	if info, err := os.Stat(beforeCandidate); err == nil && !info.IsDir() && info.Size() > 0 {
+		beforePath = beforeCandidate
+	}
+
+	afterCandidate := filepath.Join(stepDir, "after.png")
+	if err := c.captureMaskedScreenshot(ctx, afterCandidate, false); err == nil {
+		if info, sErr := os.Stat(afterCandidate); sErr == nil && !info.IsDir() && info.Size() > 0 {
+			afterPath = afterCandidate
+		}
+	}
+
+	if beforePath == "" && afterPath == "" {
+		return "", "", false
+	}
+	return beforePath, afterPath, true
+}
+
+func (c *Collector) captureMaskedScreenshot(ctx context.Context, destPath string, annotate bool) error {
+	rawShot := destPath + ".raw.png"
+	defer func() {
+		_ = os.Remove(rawShot)
+	}()
+
+	var boxes []SecretBox
+	switch {
+	case c.opts.Driver != nil:
+		if err := c.opts.Driver.Screenshot(ctx, rawShot, annotate); err != nil {
+			return err
+		}
+		boxes = c.collectSecretBoxes(ctx)
+	case c.opts.DesktopDriver != nil:
+		if err := c.opts.DesktopDriver.DesktopScreenshot(ctx, rawShot); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("no screenshot driver available")
+	}
+
+	masked, err := c.customScrubber.MaskScreenshot(ctx, rawShot, destPath, boxes)
+	if err != nil {
+		c.warnings = append(c.warnings, err.Error())
+		return err
+	}
+	c.boxesMaskedCount += masked
+	return nil
+}
+
+func stepHasVisualSoftAssertion(step spec.Step) bool {
+	for _, a := range step.Assertions {
+		if a.Mode != "soft" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(a.Kind)) {
+		case "visual_judge", "visual_diff", "soft_visual", "layout_check", "composite_soft", "visual_and_semantic", "soft_composite":
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Collector) collectSecretBoxes(ctx context.Context) []SecretBox {

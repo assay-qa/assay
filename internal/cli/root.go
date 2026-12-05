@@ -9,6 +9,7 @@ import (
 
 	"github.com/assay-qa/assay/internal/coverage"
 	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
@@ -39,6 +40,8 @@ type Dependencies struct {
 	TriageRouter   *model.RoleRouter
 	HealRouter     *model.RoleRouter
 	GenerateRouter *model.RoleRouter
+	ExploreRouter  *model.RoleRouter
+	ExploreDriver  explore.ExploreDriver
 	EvalRouter     *model.RoleRouter
 	CoverageRouter *model.RoleRouter
 	CoverageSync   coverage.SyncFunc
@@ -85,6 +88,8 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runGenerate(rest, stdout, stderr, deps)
 	case "eval":
 		return runEval(rest, stdout, stderr, deps)
+	case "explore":
+		return runExplore(rest, stdout, stderr, deps)
 	case "coverage":
 		return runCoverage(rest, stdout, stderr, deps)
 	case "studio":
@@ -127,6 +132,7 @@ Available Commands:
   coverage    Compute AC coverage matrix (ROLE-07, acRefs, FlakeStore)
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
   eval        Run the Golden Model Evaluation Harness (Macro-F1, safety gate, cost)
+  explore     Discover prioritized candidate outlines in bounded read-only mode (PRD-021)
   gc          Prune old local Evidence Bundles while keeping newest runs
   generate    Draft and compile *.assay.json specs from ACs with ROLE-01/ROLE-02
   heal        Propose & apply approval-gated JSON Patch repairs with ROLE-06

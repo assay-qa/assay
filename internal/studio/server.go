@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/evidence"
+	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/heal"
 	"github.com/assay-qa/assay/internal/model"
@@ -48,8 +49,10 @@ type Config struct {
 	TriageRouter           *model.RoleRouter
 	HealRouter             *model.RoleRouter
 	GenerateRouter         *model.RoleRouter
+	ExploreRouter          *model.RoleRouter
 	CoverageRouter         *model.RoleRouter
 	GenerateSnapshotSource generate.SnapshotSource
+	ExploreDriverFactory   func() (explore.ExploreDriver, error)
 	SnapshotProvider       SnapshotProvider
 	FlakeStorePath         string
 	DefaultACFile          string

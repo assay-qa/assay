@@ -2,6 +2,8 @@ import type {
   ApprovalItem,
   ApproverRole,
   CoverageResponse,
+  ExploreRequest,
+  ExploreResponse,
   GenerateRequest,
   GenerateResponse,
   RunRecord,
@@ -154,6 +156,13 @@ export async function clearRecorderSteps(): Promise<{ cleared: boolean }> {
 
 export async function generateSpec(params: GenerateRequest): Promise<GenerateResponse> {
   return apiFetch('/api/v1/generate', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function exploreSite(params: ExploreRequest): Promise<ExploreResponse> {
+  return apiFetch('/api/v1/explore', {
     method: 'POST',
     body: JSON.stringify(params),
   });

@@ -359,6 +359,58 @@ export interface GenerateResponse {
   savedPath?: string;
 }
 
+export interface ExploreLandmark {
+  role?: string;
+  name?: string;
+  testId?: string;
+  label?: string;
+  placeholder?: string;
+  css?: string;
+  href?: string;
+}
+
+export interface ExploreCandidate {
+  id: string;
+  rank: number;
+  priority: 'high' | 'medium' | 'low' | string;
+  score: number;
+  title: string;
+  route: string;
+  rationale: string;
+  landmarks?: ExploreLandmark[];
+  outline: TestOutline;
+  suggestedPath?: string;
+  spec?: TestSpec;
+  specJson?: string;
+  writtenPath?: string;
+}
+
+export interface ExploreRequest {
+  startUrl: string;
+  allowedDomains: string[];
+  maxSteps?: number;
+  maxDepth?: number;
+  outDir?: string;
+  compileDrafts?: boolean;
+}
+
+export interface ExploreResponse {
+  startUrl: string;
+  allowedDomains: string[];
+  policyName: string;
+  maxSteps: number;
+  maxDepth: number;
+  stepsTaken: number;
+  maxDepthReached: number;
+  stopReason: string;
+  explorerSource: string;
+  candidates: ExploreCandidate[];
+  blockedUrls?: string[];
+  blockedActions?: string[];
+  warnings?: string[];
+  costUsd: number;
+}
+
 export type CoverageStatus =
   | 'COVERED_PASSING'
   | 'COVERED_FAILING'

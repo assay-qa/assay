@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/assay-qa/assay/internal/driver"
+	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/studio"
@@ -43,7 +45,7 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 
 	var sharedRouter *model.RoleRouter
-	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil || deps.GenerateRouter == nil || deps.CoverageRouter == nil) {
+	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil || deps.GenerateRouter == nil || deps.ExploreRouter == nil || deps.CoverageRouter == nil) {
 		built, err := buildRouterFromConfigPath(*configPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "studio: %v\n", err)
@@ -63,17 +65,30 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	if generateRouter == nil {
 		generateRouter = sharedRouter
 	}
+	exploreRouter := deps.ExploreRouter
+	if exploreRouter == nil {
+		exploreRouter = sharedRouter
+	}
 	coverageRouter := deps.CoverageRouter
 	if coverageRouter == nil {
 		coverageRouter = sharedRouter
 	}
 
 	var browserBin string
-	if deps.RunnerFactory == nil {
+	if deps.RunnerFactory == nil || deps.ExploreDriver == nil {
 		browserBin, _ = deps.LookPath("agent-browser")
 	}
 
 	studioFactory := buildStudioRunnerFactory(deps)
+	exploreDriverFactory := func() (explore.ExploreDriver, error) {
+		if deps.ExploreDriver != nil {
+			return deps.ExploreDriver, nil
+		}
+		if strings.TrimSpace(browserBin) == "" {
+			return nil, fmt.Errorf("agent-browser binary not found on PATH")
+		}
+		return driver.NewBrowserDriver(driver.WithBinary(browserBin)), nil
+	}
 
 	var snapProv studio.SnapshotProvider
 	if strings.TrimSpace(*session) != "" || browserBin != "" {
@@ -94,8 +109,10 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		TriageRouter:           triageRouter,
 		HealRouter:             healRouter,
 		GenerateRouter:         generateRouter,
+		ExploreRouter:          exploreRouter,
 		CoverageRouter:         coverageRouter,
 		GenerateSnapshotSource: deps.SnapshotSource,
+		ExploreDriverFactory:   exploreDriverFactory,
 		SnapshotProvider:       snapProv,
 		DefaultACFile:          strings.TrimSpace(*acFile),
 		StaticFS:               studioassets.DistFS(),

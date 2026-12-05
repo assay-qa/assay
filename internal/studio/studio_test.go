@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/evidence"
+	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/heal"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
@@ -1037,5 +1039,103 @@ func TestStudioGenerateMultimodalImagesAndValidation(t *testing.T) {
 	_ = travResp.Body.Close()
 	if travResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for escaping imagePaths, got %d", travResp.StatusCode)
+	}
+}
+
+type stubStudioExploreDriver struct {
+	currentURL string
+	snapshots  map[string]string
+}
+
+func (d *stubStudioExploreDriver) ConfigureSession(driver.SessionConfig)          {}
+func (d *stubStudioExploreDriver) OpenSession(context.Context, string) error      { return nil }
+func (d *stubStudioExploreDriver) CloseSession(context.Context, string) error     { return nil }
+func (d *stubStudioExploreDriver) CurrentURL(context.Context) (string, error)     { return d.currentURL, nil }
+func (d *stubStudioExploreDriver) CompactSnapshot(context.Context) (string, error) {
+	return d.snapshots[d.currentURL], nil
+}
+func (d *stubStudioExploreDriver) ExecuteStep(_ context.Context, st spec.Step) (driver.ActionResult, error) {
+	if st.Input != nil && st.Input.URL != "" {
+		d.currentURL = st.Input.URL
+	}
+	return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+}
+
+func TestStudioExploreEndpointAuthPolicyAndCandidates(t *testing.T) {
+	workDir := t.TempDir()
+	srv := startTestStudioServer(t, Config{
+		WorkDir: workDir,
+		BaseURL: "https://staging.example.com/",
+		ExploreDriverFactory: func() (explore.ExploreDriver, error) {
+			return &stubStudioExploreDriver{
+				snapshots: map[string]string{
+					"https://staging.example.com/":         `- link "Checkout" [href=/checkout] [testid=nav-checkout]`,
+					"https://staging.example.com/checkout": `- button "Place Order" [testid=place-order]`,
+				},
+			}, nil
+		},
+	})
+
+	// 1. Unauthenticated POST /api/v1/explore is rejected with 401.
+	unauthReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/explore", strings.NewReader(`{"startUrl":"https://staging.example.com/","allowedDomains":["staging.example.com"]}`))
+	unauthReq.Header.Set("Origin", srv.URL())
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthResp, err := newTestHTTPClient().Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth POST /api/v1/explore failed: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", unauthResp.StatusCode)
+	}
+
+	client := newAuthenticatedClient(t, srv)
+
+	// 2. Missing allowedDomains returns 400 ASY-DRV-POLICY.
+	noDomReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/explore", strings.NewReader(`{"startUrl":"https://staging.example.com/"}`))
+	noDomReq.Header.Set("Origin", srv.URL())
+	noDomReq.Header.Set("Content-Type", "application/json")
+	noDomResp, err := client.Do(noDomReq)
+	if err != nil {
+		t.Fatalf("missing allowedDomains POST failed: %v", err)
+	}
+	noDomBody, _ := io.ReadAll(noDomResp.Body)
+	_ = noDomResp.Body.Close()
+	if noDomResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(noDomBody), driver.ErrCodeDriverPolicy) {
+		t.Fatalf("expected 400 %s, got status=%d body=%s", driver.ErrCodeDriverPolicy, noDomResp.StatusCode, string(noDomBody))
+	}
+
+	// 3. Escaping outDir returns 403 ASY-STUDIO-PATH.
+	travReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/explore", strings.NewReader(`{"startUrl":"https://staging.example.com/","allowedDomains":["staging.example.com"],"outDir":"../escape"}`))
+	travReq.Header.Set("Origin", srv.URL())
+	travReq.Header.Set("Content-Type", "application/json")
+	travResp, err := client.Do(travReq)
+	if err != nil {
+		t.Fatalf("traversal outDir POST failed: %v", err)
+	}
+	_ = travResp.Body.Close()
+	if travResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on escaping outDir, got %d", travResp.StatusCode)
+	}
+
+	// 4. Authenticated bounded explore returns ranked compiled candidates.
+	okReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/explore", strings.NewReader(`{"startUrl":"https://staging.example.com/","allowedDomains":["staging.example.com"],"maxSteps":5,"maxDepth":2}`))
+	okReq.Header.Set("Origin", srv.URL())
+	okReq.Header.Set("Content-Type", "application/json")
+	okResp, err := client.Do(okReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/explore failed: %v", err)
+	}
+	okBody, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%s)", okResp.StatusCode, string(okBody))
+	}
+	var expRes explore.Result
+	if err := json.Unmarshal(okBody, &expRes); err != nil {
+		t.Fatalf("decode explore response: %v", err)
+	}
+	if expRes.PolicyName != "production-read-only" || len(expRes.Candidates) != 2 || expRes.Candidates[0].Spec == nil {
+		t.Fatalf("unexpected explore result: %+v", expRes)
 	}
 }

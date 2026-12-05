@@ -393,6 +393,82 @@ describe('GenerateWizardView (SCR-02)', () => {
 
     vi.unstubAllGlobals();
   });
+
+  it('runs bounded Explore URL (PRD-021) and hands off selected candidate into Workspace', async () => {
+    const exploredSpec: TestSpec = {
+      ...STARTER_SPEC,
+      id: 'exp_checkout',
+      title: 'Explore /checkout critical path',
+    };
+    let explorePayload: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/api/v1/explore' && init?.method === 'POST') {
+          explorePayload = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                startUrl: 'https://staging.example.com',
+                allowedDomains: ['staging.example.com'],
+                policyName: 'production-read-only',
+                maxSteps: 10,
+                maxDepth: 2,
+                stepsTaken: 2,
+                maxDepthReached: 1,
+                stopReason: 'frontier_exhausted',
+                explorerSource: 'deterministic-fallback',
+                costUsd: 0,
+                candidates: [
+                  {
+                    id: 'exp_checkout',
+                    rank: 1,
+                    priority: 'high',
+                    score: 85,
+                    title: 'Explore /checkout critical path',
+                    route: '/checkout',
+                    rationale: 'depth=1; revenue/checkout route',
+                    suggestedPath: 'tests/explore-checkout.assay.json',
+                    outline: { title: 'Checkout', acRefs: ['EXP_CHECKOUT'], steps: [] },
+                    spec: exploredSpec,
+                  },
+                ],
+              }),
+          };
+        }
+        throw new Error(`unexpected fetch ${String(input)}`);
+      }),
+    );
+
+    const onOpenCompiledSpec = vi.fn();
+    render(
+      <GenerateWizardView
+        defaultBaseUrl="https://staging.example.com"
+        onOpenCompiledSpec={onOpenCompiledSpec}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Explore URL (PRD-021)' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run Bounded Explore' }));
+
+    await screen.findByText('/checkout');
+    expect(explorePayload).toMatchObject({
+      startUrl: 'https://staging.example.com',
+      allowedDomains: ['staging.example.com'],
+      compileDrafts: true,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open in Workspace' }));
+    expect(onOpenCompiledSpec).toHaveBeenCalledWith(
+      'tests/explore-checkout.assay.json',
+      exploredSpec,
+      expect.stringContaining('/checkout'),
+    );
+
+    vi.unstubAllGlobals();
+  });
 });
 
 describe('CoverageDashboardView (SCR-05)', () => {

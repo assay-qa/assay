@@ -881,6 +881,97 @@ func (b *BrowserDriver) DiffScreenshot(ctx context.Context, baselinePath string,
 	}, nil
 }
 
+// WebVitals runs `agent-browser vitals --json` and normalizes LCP, CLS, TTFB, FCP, and INP metrics.
+func (b *BrowserDriver) WebVitals(ctx context.Context) (WebVitals, error) {
+	b.mu.RLock()
+	timeout := b.cfg.ProbeTimeout
+	b.mu.RUnlock()
+
+	res, out, err := b.runCLI(ctx, []string{"vitals"}, timeout, nil)
+	if err != nil {
+		return WebVitals{}, err
+	}
+	if !res.ok(out) {
+		return WebVitals{}, fmt.Errorf("vitals check failed: %s", res.errorMessage(out))
+	}
+	return parseWebVitalsMap(res.Data), nil
+}
+
+func parseWebVitalsMap(data map[string]any) WebVitals {
+	var vitals WebVitals
+	sources := []map[string]any{data}
+	for _, nestedKey := range []string{"vitals", "metrics"} {
+		if sub, ok := data[nestedKey].(map[string]any); ok {
+			sources = append(sources, sub)
+		}
+	}
+	for _, src := range sources {
+		if vitals.LCP == nil {
+			vitals.LCP = extractVitalMetric(src, "lcp", "lcpMs")
+		}
+		if vitals.CLS == nil {
+			vitals.CLS = extractVitalMetric(src, "cls")
+		}
+		if vitals.TTFB == nil {
+			vitals.TTFB = extractVitalMetric(src, "ttfb", "ttfbMs")
+		}
+		if vitals.FCP == nil {
+			vitals.FCP = extractVitalMetric(src, "fcp", "fcpMs")
+		}
+		if vitals.INP == nil {
+			vitals.INP = extractVitalMetric(src, "inp", "inpMs")
+		}
+	}
+	return vitals
+}
+
+func extractVitalMetric(m map[string]any, names ...string) *float64 {
+	if m == nil {
+		return nil
+	}
+	for k, raw := range m {
+		matched := false
+		for _, want := range names {
+			if strings.EqualFold(strings.TrimSpace(k), want) {
+				matched = true
+				break
+			}
+		}
+		if !matched || raw == nil {
+			continue
+		}
+		if v, ok := floatFromAnyVital(raw); ok {
+			return &v
+		}
+		if obj, ok := raw.(map[string]any); ok {
+			for _, vk := range []string{"value", "ms", "score"} {
+				if v, ok := floatFromAnyVital(obj[vk]); ok {
+					return &v
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func floatFromAnyVital(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
 func (b *BrowserDriver) resolveProbeSelector(ctx context.Context, target spec.Target, probeTimeout time.Duration) (string, error) {
 	chain := LocatorChain(target)
 	var snapRefs []SnapshotRef

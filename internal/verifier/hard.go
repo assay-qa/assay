@@ -83,6 +83,8 @@ func (v *HardVerifier) EvaluateHard(ctx context.Context, a spec.Assertion) (Asse
 		return v.evalA11yMaxViolations(ctx, a, t0)
 	case "pixel_diff_max":
 		return v.evalPixelDiffMax(ctx, a, t0)
+	case "vitals_threshold":
+		return v.evalVitalsThreshold(ctx, a, t0)
 	case "network_status":
 		return v.evalNetworkStatus(ctx, a, t0)
 	case "console_zero_errors":
@@ -614,6 +616,179 @@ func parsePixelDiffParams(a spec.Assertion) (float64, string, error) {
 		return 0, "", fmt.Errorf("pixel_diff_max requires baseline screenshot path (urlFilter or expected.baselinePath)")
 	}
 	return maxRatio, baselinePath, nil
+}
+
+func (v *HardVerifier) evalVitalsThreshold(ctx context.Context, a spec.Assertion, started time.Time) (AssertionResult, error) {
+	vp, ok := v.probe.(driver.VitalsProbe)
+	if !ok {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Error:       "vitals_threshold requires driver.VitalsProbe",
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, fmt.Errorf("probe does not implement VitalsProbe")
+	}
+
+	thresholds, parseErr := parseVitalsThresholds(a.Expected)
+	if parseErr != nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Expected:    formatExpected(a.Expected),
+			Error:       parseErr.Error(),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	vitals, err := vp.WebVitals(ctx)
+	if err != nil {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Expected:    formatVitalsThresholds(thresholds),
+			Error:       err.Error(),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	actualByMetric := map[string]*float64{
+		"lcp":  vitals.LCP,
+		"cls":  vitals.CLS,
+		"ttfb": vitals.TTFB,
+		"fcp":  vitals.FCP,
+		"inp":  vitals.INP,
+	}
+
+	var actualParts []string
+	var failures []string
+	for _, metric := range []string{"lcp", "cls", "ttfb", "fcp", "inp"} {
+		maxVal, wantMetric := thresholds[metric]
+		if !wantMetric {
+			continue
+		}
+		gotPtr := actualByMetric[metric]
+		if gotPtr == nil {
+			actualParts = append(actualParts, fmt.Sprintf("%s=missing", metric))
+			failures = append(failures, fmt.Sprintf("%s metric unavailable (expected <= %s)", metric, formatFloatCompact(maxVal)))
+			continue
+		}
+		actualParts = append(actualParts, fmt.Sprintf("%s=%s", metric, formatFloatCompact(*gotPtr)))
+		if *gotPtr > maxVal {
+			failures = append(failures, fmt.Sprintf("%s=%s exceeds max %s", metric, formatFloatCompact(*gotPtr), formatFloatCompact(maxVal)))
+		}
+	}
+
+	expectedStr := formatVitalsThresholds(thresholds)
+	actualStr := strings.Join(actualParts, ", ")
+	if len(failures) > 0 {
+		return AssertionResult{
+			AssertionID: a.ID,
+			Kind:        a.Kind,
+			Mode:        "hard",
+			Verdict:     VerdictFail,
+			Actual:      actualStr,
+			Expected:    expectedStr,
+			Error:       strings.Join(failures, "; "),
+			DurationMS:  time.Since(started).Milliseconds(),
+		}, nil
+	}
+
+	return AssertionResult{
+		AssertionID: a.ID,
+		Kind:        a.Kind,
+		Mode:        "hard",
+		Verdict:     VerdictPass,
+		Actual:      actualStr,
+		Expected:    expectedStr,
+		DurationMS:  time.Since(started).Milliseconds(),
+	}, nil
+}
+
+func parseVitalsThresholds(raw any) (map[string]float64, error) {
+	thresholds := make(map[string]float64)
+	addMetric := func(rawKey string, val any) error {
+		canon := canonicalVitalMetric(rawKey)
+		if canon == "" {
+			return nil
+		}
+		parsed, ok := parseFloat(val)
+		if !ok || parsed < 0 {
+			return fmt.Errorf("vitals_threshold metric %q requires non-negative number, got %v", rawKey, val)
+		}
+		thresholds[canon] = parsed
+		return nil
+	}
+
+	switch val := raw.(type) {
+	case map[string]any:
+		for k, v := range val {
+			if err := addMetric(k, v); err != nil {
+				return nil, err
+			}
+		}
+	case string:
+		for _, part := range strings.Split(val, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			var k, v string
+			var found bool
+			if left, right, ok := strings.Cut(p, "<="); ok {
+				k, v, found = left, right, true
+			} else if left, right, ok := strings.Cut(p, "="); ok {
+				k, v, found = left, right, true
+			}
+			if !found {
+				return nil, fmt.Errorf("vitals_threshold string %q must use metric<=value or metric=value", p)
+			}
+			if err := addMetric(k, v); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		return nil, fmt.Errorf("vitals_threshold requires expected metric map or string, got %T", raw)
+	}
+
+	if len(thresholds) == 0 {
+		return nil, fmt.Errorf("vitals_threshold requires at least one metric threshold (lcp, cls, ttfb, fcp, inp)")
+	}
+	return thresholds, nil
+}
+
+func canonicalVitalMetric(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.TrimPrefix(norm, "max_")
+	norm = strings.TrimPrefix(norm, "max")
+	norm = strings.TrimSuffix(norm, "_ms")
+	norm = strings.TrimSuffix(norm, "ms")
+	norm = strings.Trim(norm, "_-")
+	switch norm {
+	case "lcp", "cls", "ttfb", "fcp", "inp":
+		return norm
+	default:
+		return ""
+	}
+}
+
+func formatVitalsThresholds(thresholds map[string]float64) string {
+	var parts []string
+	for _, metric := range []string{"lcp", "cls", "ttfb", "fcp", "inp"} {
+		if v, ok := thresholds[metric]; ok {
+			parts = append(parts, fmt.Sprintf("%s<=%s", metric, formatFloatCompact(v)))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatFloatCompact(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 func parseFloat(v any) (float64, bool) {

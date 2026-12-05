@@ -43,6 +43,7 @@ type RunConfig struct {
 	EvidenceDir    string
 	BrowserBinary  string
 	DesktopBinary  string
+	StopAtStep     string
 	VerifierRouter *model.RoleRouter
 }
 
@@ -51,6 +52,7 @@ type RunReport struct {
 	AllPassed              bool                            `json:"allPassed"`
 	TotalSpecs             int                             `json:"totalSpecs"`
 	PassedSpecs            int                             `json:"passedSpecs"`
+	FlakyPassedSpecs       int                             `json:"flakyPassedSpecs,omitempty"`
 	FailedSpecs            int                             `json:"failedSpecs"`
 	NeedsReviewSpecs       int                             `json:"needsReviewSpecs,omitempty"`
 	AbortedSpecs           int                             `json:"abortedSpecs"`
@@ -79,6 +81,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	headed := fs.Bool("headed", false, "Run browser in headed mode")
 	timeoutMS := fs.Int("timeout", 25000, "Default per-step timeout in milliseconds")
 	session := fs.String("session", "", "Session ID prefix for browser isolation")
+	stepTarget := fs.String("step", "", "Execute up to and verify the specified step number (1-based) or step ID")
+	retries := fs.Int("retries", 0, "Number of test-level retries on failure (recovered runs are marked FLAKY_PASS)")
 	skipSoft := fs.Bool("skip-soft", false, "Skip soft assertions during deterministic replay")
 	strictSoft := fs.Bool("strict-soft", false, "Fail run with exit code 1 when any soft assertion resolves to NEEDS_REVIEW")
 	evidenceDir := fs.String("evidence-dir", "", "Directory to write scrubbed Evidence Bundles (default disabled when empty)")
@@ -101,10 +105,14 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		fmt.Fprintf(stderr, "run: --parallel must be >= 1 (got %d)\n", *parallel)
 		return ExitConfigOrInfra
 	}
+	if *retries < 0 {
+		fmt.Fprintf(stderr, "run: --retries must be >= 0 (got %d)\n", *retries)
+		return ExitConfigOrInfra
+	}
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--env <name>] [--base-url <url>] [--allowed-domains <domains>] [--action-policy <preset-or-path>] [--headed] [--timeout <ms>] [--session <id>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--pr-summary <path>] [--ac-file <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--env <name>] [--base-url <url>] [--allowed-domains <domains>] [--action-policy <preset-or-path>] [--headed] [--timeout <ms>] [--session <id>] [--step <n|id>] [--retries <N>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--pr-summary <path>] [--ac-file <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -277,55 +285,88 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	trimmedBaseURL := strings.TrimSpace(*baseURL)
 	trimmedEvidenceDir := strings.TrimSpace(*evidenceDir)
 
+	trimmedStep := strings.TrimSpace(*stepTarget)
+	maxTestRetries := *retries
 	execResults := make([]runner.RunResult, len(loaded))
 	executeOne := func(idx int) {
 		item := loaded[idx]
-		sid := buildSessionIDWithStamp(*session, runStamp, idx, len(loaded))
-		cfg := RunConfig{
-			Driver:         item.spec.Driver,
-			Env:            resolvedEnv,
-			BaseURL:        trimmedBaseURL,
-			AllowedDomains: append([]string(nil), cliAllowedDomains...),
-			ActionPolicy:   parsedPolicy,
-			Headed:         *headed,
-			Timeout:        stepTimeout,
-			SessionID:      sid,
-			SpecFile:       item.path,
-			SkipSoft:       *skipSoft,
-			StrictSoft:     *strictSoft,
-			EvidenceDir:    trimmedEvidenceDir,
-			BrowserBinary:  browserBin,
-			DesktopBinary:  desktopBin,
-			VerifierRouter: verifierRouter,
-		}
-		r, rErr := factory(cfg)
-		if rErr != nil {
-			execResults[idx] = runner.RunResult{
-				TestID:     item.spec.ID,
-				SpecFile:   item.path,
-				SessionID:  sid,
-				FinalState: runner.StateAborted,
-				ErrorCode:  "ASY-DRV-INFRA",
-				Error:      rErr.Error(),
-			}
-			return
-		}
+		baseSID := buildSessionIDWithStamp(*session, runStamp, idx, len(loaded))
+		var finalRes runner.RunResult
+		totalLLMCalls := 0
+		totalCostUSD := 0.0
+		var totalDurationMS int64
 
-		res, execErr := r.Execute(context.Background(), item.spec)
-		if res.SpecFile == "" {
-			res.SpecFile = item.path
+		for attempt := 0; attempt <= maxTestRetries; attempt++ {
+			attemptSID := baseSID
+			if attempt > 0 {
+				attemptSID = fmt.Sprintf("%s_retry%d", baseSID, attempt)
+			}
+			cfg := RunConfig{
+				Driver:         item.spec.Driver,
+				Env:            resolvedEnv,
+				BaseURL:        trimmedBaseURL,
+				AllowedDomains: append([]string(nil), cliAllowedDomains...),
+				ActionPolicy:   parsedPolicy,
+				Headed:         *headed,
+				Timeout:        stepTimeout,
+				SessionID:      attemptSID,
+				SpecFile:       item.path,
+				SkipSoft:       *skipSoft,
+				StrictSoft:     *strictSoft,
+				EvidenceDir:    trimmedEvidenceDir,
+				BrowserBinary:  browserBin,
+				DesktopBinary:  desktopBin,
+				StopAtStep:     trimmedStep,
+				VerifierRouter: verifierRouter,
+			}
+			r, rErr := factory(cfg)
+			if rErr != nil {
+				finalRes = runner.RunResult{
+					TestID:     item.spec.ID,
+					SpecFile:   item.path,
+					SessionID:  attemptSID,
+					FinalState: runner.StateAborted,
+					ErrorCode:  "ASY-DRV-INFRA",
+					Error:      rErr.Error(),
+				}
+				break
+			}
+
+			res, execErr := r.Execute(context.Background(), item.spec)
+			if res.SpecFile == "" {
+				res.SpecFile = item.path
+			}
+			if res.SessionID == "" {
+				res.SessionID = attemptSID
+			}
+			if res.TestID == "" {
+				res.TestID = item.spec.ID
+			}
+			if execErr != nil && res.FinalState == "" {
+				res.FinalState = runner.StateAborted
+				res.Error = execErr.Error()
+			}
+
+			totalLLMCalls += res.LLMCalls
+			totalCostUSD += res.LLMCostUSD
+			totalDurationMS += res.DurationMS
+			res.LLMCalls = totalLLMCalls
+			res.LLMCostUSD = totalCostUSD
+			res.DurationMS = totalDurationMS
+
+			if res.Passed && attempt > 0 {
+				res.FlakyPass = true
+				res.TestRetriesUsed = attempt
+			} else if attempt > 0 {
+				res.TestRetriesUsed = attempt
+			}
+			finalRes = res
+
+			if res.Passed || res.FinalState == runner.StateAborted || res.FinalState == runner.StateNeedsReview {
+				break
+			}
 		}
-		if res.SessionID == "" {
-			res.SessionID = sid
-		}
-		if res.TestID == "" {
-			res.TestID = item.spec.ID
-		}
-		if execErr != nil && res.FinalState == "" {
-			res.FinalState = runner.StateAborted
-			res.Error = execErr.Error()
-		}
-		execResults[idx] = res
+		execResults[idx] = finalRes
 	}
 
 	workers := *parallel
@@ -388,12 +429,12 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			wasQuarantined, _ := flakeStore.IsQuarantined(res.TestID)
 			isQuarantined = wasQuarantined
 			if res.FinalState != runner.StateAborted {
-				retries := sumStepRetries(res.Steps)
+				retries := sumStepRetries(res.Steps) + res.TestRetriesUsed
 				rec, recErr := flakeStore.RecordRun(triage.RunObservation{
 					RunID:       res.RunID,
 					TestID:      res.TestID,
 					Passed:      res.Passed,
-					FlakyPass:   res.Passed && retries > 0,
+					FlakyPass:   res.Passed && (res.FlakyPass || retries > 0),
 					RetriesUsed: retries,
 					ErrorCode:   res.ErrorCode,
 					DurationMS:  res.DurationMS,
@@ -409,6 +450,10 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 		if res.Passed {
 			report.PassedSpecs++
+			if res.FlakyPass {
+				report.FlakyPassedSpecs++
+				report.Warnings = append(report.Warnings, fmt.Sprintf("warning: %s passed after %d retry(s) (FLAKY_PASS)", res.TestID, res.TestRetriesUsed))
+			}
 		} else {
 			report.AllPassed = false
 			switch res.FinalState {
@@ -664,6 +709,9 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	} else {
 		for _, res := range report.Results {
 			status := "PASS"
+			if res.Passed && res.FlakyPass {
+				status = "FLAKY_PASS"
+			}
 			outW := stdout
 			if !res.Passed {
 				switch res.FinalState {
@@ -802,6 +850,7 @@ func defaultRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 		StrictSoft:     cfg.StrictSoft,
 		EvidenceDir:    cfg.EvidenceDir,
 		DefaultTimeout: cfg.Timeout,
+		StopAtStep:     cfg.StopAtStep,
 	})
 	return r, nil
 }

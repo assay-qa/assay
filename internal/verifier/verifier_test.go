@@ -600,3 +600,95 @@ func TestDesktopHardAssertionsAndDesktopProp(t *testing.T) {
 		})
 	}
 }
+
+type vitalsStubProbe struct {
+	*stubProbe
+	vitals    driver.WebVitals
+	vitalsErr error
+}
+
+func (s *vitalsStubProbe) WebVitals(context.Context) (driver.WebVitals, error) {
+	return s.vitals, s.vitalsErr
+}
+
+func ptrFloat64(v float64) *float64 { return &v }
+
+func TestVitalsThresholdHardAssertion(t *testing.T) {
+	ctx := context.Background()
+	probe := &vitalsStubProbe{
+		stubProbe: &stubProbe{url: "http://127.0.0.1:3000"},
+		vitals: driver.WebVitals{
+			LCP:  ptrFloat64(1850),
+			CLS:  ptrFloat64(0.05),
+			TTFB: ptrFloat64(120),
+		},
+	}
+	v := NewHardVerifier(probe, HardOptions{PollTimeout: 20 * time.Millisecond, PollInterval: 5 * time.Millisecond})
+
+	cases := []struct {
+		name         string
+		assertion    spec.Assertion
+		wantVerdict  Verdict
+		wantContains string
+	}{
+		{
+			name: "map_thresholds_pass",
+			assertion: spec.Assertion{
+				ID:       "vt1",
+				Mode:     "hard",
+				Kind:     "vitals_threshold",
+				Expected: map[string]any{"lcp": 2500.0, "cls": 0.1},
+			},
+			wantVerdict:  VerdictPass,
+			wantContains: "lcp=1850",
+		},
+		{
+			name: "shorthand_thresholds_pass",
+			assertion: spec.Assertion{
+				ID:       "vt2",
+				Mode:     "hard",
+				Kind:     "vitals_threshold",
+				Expected: "lcp<=2500, cls<=0.1, ttfb<=200",
+			},
+			wantVerdict:  VerdictPass,
+			wantContains: "ttfb=120",
+		},
+		{
+			name: "exceeds_threshold_fails",
+			assertion: spec.Assertion{
+				ID:       "vt3",
+				Mode:     "hard",
+				Kind:     "vitals_threshold",
+				Expected: "lcp<=1500,cls<=0.1",
+			},
+			wantVerdict:  VerdictFail,
+			wantContains: "lcp=1850 exceeds max 1500",
+		},
+		{
+			name: "missing_metric_fails",
+			assertion: spec.Assertion{
+				ID:       "vt4",
+				Mode:     "hard",
+				Kind:     "vitals_threshold",
+				Expected: map[string]any{"inp": 200.0},
+			},
+			wantVerdict:  VerdictFail,
+			wantContains: "inp=missing",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := v.EvaluateHard(ctx, tc.assertion)
+			if err != nil {
+				t.Fatalf("EvaluateHard error: %v", err)
+			}
+			if res.Verdict != tc.wantVerdict || res.CostUSD != 0 {
+				t.Fatalf("expected verdict=%s cost=0, got %+v", tc.wantVerdict, res)
+			}
+			if tc.wantContains != "" && !strings.Contains(res.Actual, tc.wantContains) && !strings.Contains(res.Error, tc.wantContains) && !strings.Contains(res.Reasoning, tc.wantContains) {
+				t.Fatalf("expected diagnostic %q in %+v", tc.wantContains, res)
+			}
+		})
+	}
+}

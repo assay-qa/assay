@@ -4,9 +4,11 @@ package cli
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"os/exec"
 
 	"github.com/assay-qa/assay/internal/coverage"
+	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
@@ -29,9 +31,11 @@ type RunnerFactory func(cfg RunConfig) (runner.Runner, error)
 
 // Dependencies injects host lookups and runner factories for deterministic testing.
 type Dependencies struct {
-	LookPath       LookPathFunc
-	RunnerFactory  RunnerFactory
-	VerifierRouter *model.RoleRouter
+	LookPath         LookPathFunc
+	RunnerFactory    RunnerFactory
+	DoctorRunner     driver.CommandRunner
+	DoctorHTTPClient *http.Client
+	VerifierRouter   *model.RoleRouter
 	TriageRouter   *model.RoleRouter
 	HealRouter     *model.RoleRouter
 	GenerateRouter *model.RoleRouter
@@ -64,7 +68,7 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 	case "version", "--version", "-v":
 		return runVersion(rest, stdout, stderr)
 	case "doctor":
-		return runDoctor(rest, stdout, stderr, deps.LookPath)
+		return runDoctor(rest, stdout, stderr, deps)
 	case "validate":
 		return runValidate(rest, stdout, stderr)
 	case "run":

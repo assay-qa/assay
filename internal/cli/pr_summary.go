@@ -42,8 +42,8 @@ func RenderPRSummaryMarkdown(report RunReport, specsByPath map[string]*spec.Test
 	b.WriteString("| :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n")
 	fmt.Fprintf(
 		&b,
-		"| %d | %d | %s | %d | %d | %s | $%.4f (%d calls) |\n\n",
-		report.PassedSpecs,
+		"| %s | %d | %s | %d | %d | %s | $%.4f (%d calls) |\n\n",
+		formatPassedCell(report),
 		report.FailedSpecs,
 		formatQuarantinedCell(report),
 		report.NeedsReviewSpecs,
@@ -94,6 +94,16 @@ func RenderPRSummaryMarkdown(report RunReport, specsByPath map[string]*spec.Test
 		b.WriteString("\n```\n\n")
 	}
 
+	if report.FlakyPassedSpecs > 0 {
+		b.WriteString("### Flaky Passes\n\n")
+		for _, res := range report.Results {
+			if res.Passed && res.FlakyPass {
+				fmt.Fprintf(&b, "- `%s`: `FLAKY_PASS` (recovered after %d retry(s))\n", sanitizeMarkdownCode(res.TestID), res.TestRetriesUsed)
+			}
+		}
+		b.WriteString("\n")
+	}
+
 	if len(report.Warnings) > 0 {
 		b.WriteString("### Warnings\n\n")
 		for _, w := range report.Warnings {
@@ -131,7 +141,17 @@ func overallSummaryStatus(report RunReport) string {
 	if report.NeedsReviewSpecs > 0 {
 		return "NEEDS_REVIEW"
 	}
+	if report.FlakyPassedSpecs > 0 {
+		return "FLAKY_PASS"
+	}
 	return "PASSED"
+}
+
+func formatPassedCell(report RunReport) string {
+	if report.FlakyPassedSpecs > 0 {
+		return fmt.Sprintf("%d (%d flaky)", report.PassedSpecs, report.FlakyPassedSpecs)
+	}
+	return fmt.Sprintf("%d", report.PassedSpecs)
 }
 
 func formatQuarantinedCell(report RunReport) string {
@@ -257,6 +277,12 @@ func formatLocalReproCommand(res runner.RunResult, baseURL string) string {
 	args := []string{"assay", "run", shellQuoteIfNeeded(specTarget)}
 	if trimmedURL := strings.TrimSpace(baseURL); trimmedURL != "" {
 		args = append(args, "--base-url", shellQuoteIfNeeded(trimmedURL))
+	}
+	for _, st := range res.Steps {
+		if !st.Passed && strings.TrimSpace(st.StepID) != "" {
+			args = append(args, "--step", shellQuoteIfNeeded(strings.TrimSpace(st.StepID)))
+			break
+		}
 	}
 	return strings.Join(args, " ")
 }

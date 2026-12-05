@@ -193,3 +193,17 @@ type ExtendedWebProbe interface {
 	A11yViolations(ctx context.Context) ([]A11yViolation, error)
 	DiffScreenshot(ctx context.Context, baselinePath string, threshold float64) (PixelDiffResult, error)
 }
+
+// WebVitals captures Core Web Vitals and hydration timing metrics returned by `agent-browser vitals --json`.
+type WebVitals struct {
+	LCP  *float64 `json:"lcp,omitempty"`
+	CLS  *float64 `json:"cls,omitempty"`
+	TTFB *float64 `json:"ttfb,omitempty"`
+	FCP  *float64 `json:"fcp,omitempty"`
+	INP  *float64 `json:"inp,omitempty"`
+}
+
+// VitalsProbe exposes Core Web Vitals measurement for `vitals_threshold` Hard assertions (SRS-010).
+type VitalsProbe interface {
+	WebVitals(ctx context.Context) (WebVitals, error)
+}

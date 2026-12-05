@@ -418,3 +418,47 @@ func TestExtendedWebProbeMethods(t *testing.T) {
 		t.Fatalf("expected extended probe commands, got %d", len(seenArgs))
 	}
 }
+
+func TestBrowserDriverWebVitalsAndHybridDelegation(t *testing.T) {
+	t.Run("nested_vitals_envelope", func(t *testing.T) {
+		var sawVitalsJSON bool
+		drv := NewBrowserDriver(WithCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
+			if hasArg(args, "vitals") && hasArg(args, "--json") {
+				sawVitalsJSON = true
+				return CommandOutput{Stdout: `{"success":true,"data":{"vitals":{"lcp":1420.5,"cls":0.04,"ttfb":180,"fcp":950,"inp":75}}}`}, nil
+			}
+			return CommandOutput{Stdout: `{"success":true,"data":{}}`}, nil
+		}))
+		_ = drv.OpenSession(context.Background(), "s-vitals")
+		v, err := drv.WebVitals(context.Background())
+		if err != nil {
+			t.Fatalf("WebVitals error: %v", err)
+		}
+		if !sawVitalsJSON {
+			t.Fatal("expected vitals --json invocation")
+		}
+		if v.LCP == nil || *v.LCP != 1420.5 || v.CLS == nil || *v.CLS != 0.04 || v.TTFB == nil || *v.TTFB != 180 || v.FCP == nil || *v.FCP != 950 || v.INP == nil || *v.INP != 75 {
+			t.Fatalf("unexpected WebVitals: %+v", v)
+		}
+	})
+
+	t.Run("flat_envelope_and_hybrid_bridge", func(t *testing.T) {
+		webDrv := NewBrowserDriver(WithCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
+			if hasArg(args, "vitals") {
+				return CommandOutput{Stdout: `{"success":true,"data":{"lcp":2100,"CLS":0.09}}`}, nil
+			}
+			return CommandOutput{Stdout: `{"success":true,"data":{}}`}, nil
+		}))
+		deskDrv := NewDesktopDriver(WithDesktopCommandRunner(func(_ context.Context, _ string, _ []string, _ []string) (CommandOutput, error) {
+			return CommandOutput{Stdout: `{"ok":true}`}, nil
+		}))
+		bridge := NewHybridElectronBridge(deskDrv, webDrv)
+		v, err := bridge.WebVitals(context.Background())
+		if err != nil {
+			t.Fatalf("bridge WebVitals error: %v", err)
+		}
+		if v.LCP == nil || *v.LCP != 2100 || v.CLS == nil || *v.CLS != 0.09 || v.TTFB != nil {
+			t.Fatalf("unexpected bridge WebVitals: %+v", v)
+		}
+	})
+}

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -429,8 +430,9 @@ func TestHybridElectronBridgeStepsAndCleanup(t *testing.T) {
 type fakeVideoProcess struct {
 	stdout      io.ReadCloser
 	pw          *io.PipeWriter
-	interrupted bool
+	interrupted atomic.Bool
 	waitCh      chan struct{}
+	closeOnce   sync.Once
 }
 
 func newFakeVideoProcess() *fakeVideoProcess {
@@ -442,15 +444,21 @@ func newFakeVideoProcess() *fakeVideoProcess {
 	}
 }
 
+func (f *fakeVideoProcess) closePipes() {
+	f.closeOnce.Do(func() {
+		_ = f.pw.Close()
+		close(f.waitCh)
+	})
+}
+
 func (f *fakeVideoProcess) SignalInterrupt() error {
-	f.interrupted = true
-	_ = f.pw.Close()
-	close(f.waitCh)
+	f.interrupted.Store(true)
+	f.closePipes()
 	return nil
 }
 
 func (f *fakeVideoProcess) Terminate() error {
-	_ = f.pw.Close()
+	f.closePipes()
 	return nil
 }
 
@@ -533,7 +541,7 @@ func TestDesktopVideoRecorderOptionalFFmpegAndTraceSync(t *testing.T) {
 					_, _ = io.WriteString(fakeProc.pw, "out_time_us=200000\nprogress=continue\n")
 					return CommandOutput{Stdout: `{"ok":true,"data":{"session_id":"vid_sess"}}`}, nil
 				case strings.Contains(joined, "trace show"):
-					traceBeforeStop = !fakeProc.interrupted
+					traceBeforeStop = !fakeProc.interrupted.Load()
 					payload, _ := json.Marshal(map[string]any{
 						"ok": true,
 						"data": map[string]any{
@@ -560,8 +568,8 @@ func TestDesktopVideoRecorderOptionalFFmpegAndTraceSync(t *testing.T) {
 			t.Fatalf("CloseSession: %v", err)
 		}
 
-		if !traceBeforeStop || !fakeProc.interrupted {
-			t.Fatalf("expected trace show to run BEFORE interrupting ffmpeg: traceBeforeStop=%v interrupted=%v", traceBeforeStop, fakeProc.interrupted)
+		if !traceBeforeStop || !fakeProc.interrupted.Load() {
+			t.Fatalf("expected trace show to run BEFORE interrupting ffmpeg: traceBeforeStop=%v interrupted=%v", traceBeforeStop, fakeProc.interrupted.Load())
 		}
 
 		vMeta := drv.VideoMetadata()
@@ -582,6 +590,120 @@ func TestDesktopVideoRecorderOptionalFFmpegAndTraceSync(t *testing.T) {
 
 	// Ensure unused imports in stdlib test check stay quiet via explicit usage.
 	_ = reflect.TypeOf(exec.ErrNotFound)
+}
+
+func TestDesktopPropertyAndEvidenceHooks(t *testing.T) {
+	t.Run("desktop_property_boolean_get_and_node_fallback", func(t *testing.T) {
+		drv := NewDesktopDriver(WithDesktopCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "snapshot"):
+				return CommandOutput{Stdout: `{"ok":true,"data":{"nodes":[{"ref":"@s1:e2","role":"checkbox","name":"Auto Save","value":"on"}]}}`}, nil
+			case strings.Contains(joined, "is @s1:e2 --property checked"):
+				return CommandOutput{Stdout: `{"ok":true,"data":{"value":true}}`}, nil
+			case strings.Contains(joined, "get text @s1:e2"):
+				return CommandOutput{Stdout: `{"ok":true,"data":{"text":"Auto Save Enabled"}}`}, nil
+			case strings.Contains(joined, "get title @s1:e2"):
+				return CommandOutput{ExitCode: 1, Stdout: `{"ok":false,"error":{"code":"UNSUPPORTED","message":"no title"}}`}, nil
+			default:
+				return CommandOutput{Stdout: `{"ok":true}`}, nil
+			}
+		}))
+
+		target := spec.Target{Primary: spec.Locator{By: "desktop_role_name", Role: "checkbox", Name: "Auto Save"}}
+		ctx := context.Background()
+
+		checked, err := drv.DesktopProperty(ctx, target, "checked")
+		if err != nil || checked != "true" {
+			t.Fatalf("expected checked=true, got %q err=%v", checked, err)
+		}
+		txt, err := drv.DesktopProperty(ctx, target, "text")
+		if err != nil || txt != "Auto Save Enabled" {
+			t.Fatalf("expected text='Auto Save Enabled', got %q err=%v", txt, err)
+		}
+		title, err := drv.DesktopProperty(ctx, target, "title")
+		if err != nil || title != "Auto Save" {
+			t.Fatalf("expected node fallback title='Auto Save', got %q err=%v", title, err)
+		}
+
+		// HybridElectronBridge delegates DesktopProperty to DesktopDriver.
+		bridge := NewHybridElectronBridge(drv, NewBrowserDriver())
+		val, err := bridge.DesktopProperty(ctx, target, "checked")
+		if err != nil || val != "true" {
+			t.Fatalf("expected HybridElectronBridge.DesktopProperty checked=true, got %q err=%v", val, err)
+		}
+	})
+
+	t.Run("collect_desktop_evidence_and_idempotent_close", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+		curTime := baseTime
+		var tMu sync.Mutex
+		nowFn := func() time.Time {
+			tMu.Lock()
+			defer tMu.Unlock()
+			return curTime
+		}
+		advance := func(d time.Duration) {
+			tMu.Lock()
+			curTime = curTime.Add(d)
+			tMu.Unlock()
+		}
+
+		fakeProc := newFakeVideoProcess()
+		rec := NewDesktopVideoRecorder(DesktopVideoConfig{
+			OutputPath: filepath.Join(t.TempDir(), "desktop.webm"),
+			GOOS:       "darwin",
+			LookPath:   func(string) (string, error) { return "/usr/local/bin/ffmpeg", nil },
+			Now:        nowFn,
+			StartProcess: func(context.Context, string, []string) (VideoProcess, error) {
+				return fakeProc, nil
+			},
+		})
+		traceEpoch := float64(baseTime.Add(400*time.Millisecond).UnixNano()) / 1e6
+
+		drv := NewDesktopDriver(
+			WithDesktopVideoRecorder(rec),
+			WithDesktopCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "session start"):
+					advance(100 * time.Millisecond)
+					_, _ = io.WriteString(fakeProc.pw, "out_time_us=100000\n")
+					return CommandOutput{Stdout: `{"ok":true,"data":{"session_id":"desk_ev"}}`}, nil
+				case strings.Contains(joined, "trace show"):
+					advance(900 * time.Millisecond)
+					_, _ = io.WriteString(fakeProc.pw, "out_time_us=1000000\n")
+					return CommandOutput{Stdout: `{"ok":true,"data":{"events":[{"event":"click_export","ts_ms":` + strconvFormatFloat(traceEpoch) + `}]}}`}, nil
+				default:
+					return CommandOutput{Stdout: `{"ok":true}`}, nil
+				}
+			}),
+		)
+
+		ctx := context.Background()
+		if err := drv.OpenSession(ctx, "desk_ev"); err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+		snap, err := drv.CollectDesktopEvidence(ctx)
+		if err != nil {
+			t.Fatalf("CollectDesktopEvidence: %v", err)
+		}
+		if !snap.Video.Available || len(snap.TraceEvents) != 1 || len(snap.AlignedTrace) != 1 || !snap.AlignedTrace[0].InBounds {
+			t.Fatalf("expected available video with 1 in-bounds trace event, got %+v", snap)
+		}
+		// Deferred CloseSession after Collector.Finalize must preserve aligned trace and video metadata.
+		if err := drv.CloseSession(ctx, "desk_ev"); err != nil {
+			t.Fatalf("CloseSession: %v", err)
+		}
+		if len(drv.LastAlignedTrace()) != 1 || !drv.VideoMetadata().Available {
+			t.Fatalf("expected CloseSession to preserve aligned trace & video metadata, got trace=%+v meta=%+v", drv.LastAlignedTrace(), drv.VideoMetadata())
+		}
+	})
+}
+
+func strconvFormatFloat(v float64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
 
 func containsSlicePair(slice []string, a, b string) bool {

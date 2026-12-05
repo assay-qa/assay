@@ -319,11 +319,13 @@ func (r *DeterministicRunner) resolveEvidenceRecorder() EvidenceRecorder {
 		return nil
 	}
 	capDrv, _ := r.driver.(evidence.CaptureDriver)
+	deskCap, _ := r.driver.(evidence.DesktopCaptureDriver)
 	probe, _ := r.driver.(driver.WebProbe)
 	return evidence.NewCollector(evidence.CollectorOptions{
-		BaseDir: r.opts.EvidenceDir,
-		Driver:  capDrv,
-		Probe:   probe,
+		BaseDir:       r.opts.EvidenceDir,
+		Driver:        capDrv,
+		DesktopDriver: deskCap,
+		Probe:         probe,
 	})
 }
 

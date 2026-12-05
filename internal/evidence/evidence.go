@@ -38,20 +38,35 @@ type StepOffset struct {
 	HAREntryIndices  []int    `json:"harEntryIndices,omitempty"`
 }
 
+// DesktopVideoSummary records ADR-010 external desktop video metadata and trace alignment counts.
+type DesktopVideoSummary struct {
+	Available           bool    `json:"available"`
+	Warning             string  `json:"warning,omitempty"`
+	Codec               string  `json:"codec,omitempty"`
+	Framerate           int     `json:"framerate,omitempty"`
+	SpawnEpochMS        float64 `json:"spawnEpochMs,omitempty"`
+	PTS0EpochMS         float64 `json:"pts0EpochMs,omitempty"`
+	StopEpochMS         float64 `json:"stopEpochMs,omitempty"`
+	DurationMS          float64 `json:"durationMs,omitempty"`
+	AlignedEventsCount  int     `json:"alignedEventsCount,omitempty"`
+	InBoundsEventsCount int     `json:"inBoundsEventsCount,omitempty"`
+}
+
 // Manifest mirrors schemas/evidence.manifest.v1.json.
 type Manifest struct {
-	SchemaVersion    string           `json:"schemaVersion"`
-	RunID            string           `json:"runId"`
-	TestID           string           `json:"testId"`
-	BuildSHA         string           `json:"buildSha,omitempty"`
-	VideoPath        string           `json:"videoPath,omitempty"`
-	ContactSheetPath string           `json:"contactSheetPath,omitempty"`
-	ScrubbedHARPath  string           `json:"scrubbedHarPath,omitempty"`
-	ConsolePath      string           `json:"consolePath,omitempty"`
-	PageErrorsPath   string           `json:"pageErrorsPath,omitempty"`
-	DesktopTracePath string           `json:"desktopTracePath,omitempty"`
-	RedactionSummary RedactionSummary `json:"redactionSummary"`
-	StepOffsets      []StepOffset     `json:"stepOffsets"`
+	SchemaVersion    string               `json:"schemaVersion"`
+	RunID            string               `json:"runId"`
+	TestID           string               `json:"testId"`
+	BuildSHA         string               `json:"buildSha,omitempty"`
+	VideoPath        string               `json:"videoPath,omitempty"`
+	ContactSheetPath string               `json:"contactSheetPath,omitempty"`
+	ScrubbedHARPath  string               `json:"scrubbedHarPath,omitempty"`
+	ConsolePath      string               `json:"consolePath,omitempty"`
+	PageErrorsPath   string               `json:"pageErrorsPath,omitempty"`
+	DesktopTracePath string               `json:"desktopTracePath,omitempty"`
+	DesktopVideo     *DesktopVideoSummary `json:"desktopVideo,omitempty"`
+	RedactionSummary RedactionSummary     `json:"redactionSummary"`
+	StepOffsets      []StepOffset         `json:"stepOffsets"`
 }
 
 // SecretBox identifies sensitive screen coordinates to mask before persisting screenshots.
@@ -84,6 +99,12 @@ func ValidateManifest(m *Manifest) error {
 	}
 	if m.RedactionSummary.HARHeadersScrubbedCount < 0 || m.RedactionSummary.ScreenshotBoxesMaskedCount < 0 {
 		return fmt.Errorf("redactionSummary counts must be >= 0")
+	}
+	if m.DesktopVideo != nil {
+		if m.DesktopVideo.Framerate < 0 || m.DesktopVideo.DurationMS < 0 ||
+			m.DesktopVideo.AlignedEventsCount < 0 || m.DesktopVideo.InBoundsEventsCount < 0 {
+			return fmt.Errorf("desktopVideo counts and durations must be >= 0")
+		}
 	}
 	if m.StepOffsets == nil {
 		return fmt.Errorf("stepOffsets must be a non-nil array")

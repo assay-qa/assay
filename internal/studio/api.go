@@ -113,6 +113,7 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		baseURL = s.cfg.BaseURL
 	}
 	runCfg := RunConfig{
+		Driver:      sp.Driver,
 		BaseURL:     baseURL,
 		Timeout:     25 * time.Second,
 		SessionID:   fmt.Sprintf("studio_%d", time.Now().UnixNano()),
@@ -400,7 +401,12 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "ASY-DRV-INFRA", "runner factory not configured for mandatory Dry-Run replay")
 		return
 	}
+	dryDriver := ""
+	if loadedSpec, lErr := spec.LoadFile(item.Draft.SpecFile); lErr == nil && loadedSpec != nil {
+		dryDriver = loadedSpec.Driver
+	}
 	dryRunner, rErr := s.cfg.RunnerFactory(RunConfig{
+		Driver:    dryDriver,
 		BaseURL:   firstNonEmptyStr(item.Draft.BaseURL, s.cfg.BaseURL),
 		Timeout:   25 * time.Second,
 		SessionID: fmt.Sprintf("studio_dry_%d", time.Now().UnixNano()),

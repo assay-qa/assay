@@ -308,10 +308,98 @@ func (h *HybridElectronBridge) NotificationText(ctx context.Context) (string, er
 	return h.desktop.NotificationText(ctx)
 }
 
+// DesktopProperty delegates desktop AX property queries (`desktop_prop`) to DesktopDriver.
+func (h *HybridElectronBridge) DesktopProperty(ctx context.Context, target spec.Target, property string) (string, error) {
+	return h.desktop.DesktopProperty(ctx, target, property)
+}
+
+// StartDesktopVideo delegates ADR-010 external desktop video recording to DesktopDriver.
+func (h *HybridElectronBridge) StartDesktopVideo(ctx context.Context, videoPath string) (DesktopVideoMetadata, error) {
+	return h.desktop.StartDesktopVideo(ctx, videoPath)
+}
+
+// CollectDesktopEvidence delegates ADR-010 desktop trace & video alignment collection to DesktopDriver.
+func (h *HybridElectronBridge) CollectDesktopEvidence(ctx context.Context) (DesktopEvidenceSnapshot, error) {
+	return h.desktop.CollectDesktopEvidence(ctx)
+}
+
+// DesktopScreenshot delegates desktop PNG screenshot capture to DesktopDriver.
+func (h *HybridElectronBridge) DesktopScreenshot(ctx context.Context, path string) error {
+	return h.desktop.DesktopScreenshot(ctx, path)
+}
+
+// Evidence CaptureDriver delegations (preferring connected webview CDP, falling back to DesktopDriver):
+
+// StartRecording delegates web video recording when CDP/web is active, otherwise fails cleanly so DesktopVideoRecorder takes over.
+func (h *HybridElectronBridge) StartRecording(ctx context.Context, videoPath string, contactSheet bool) error {
+	h.mu.Lock()
+	webActive := h.cdpConnected || h.webOpened
+	h.mu.Unlock()
+	if !webActive {
+		return fmt.Errorf("hybrid web CDP session not yet active; deferring to desktop video capture")
+	}
+	return h.web.StartRecording(ctx, videoPath, contactSheet)
+}
+
+// StopRecording delegates stopping web video recording to BrowserDriver.
+func (h *HybridElectronBridge) StopRecording(ctx context.Context) error {
+	return h.web.StopRecording(ctx)
+}
+
+// StartHAR delegates HAR recording start to BrowserDriver when web CDP is active.
+func (h *HybridElectronBridge) StartHAR(ctx context.Context) error {
+	h.mu.Lock()
+	webActive := h.cdpConnected || h.webOpened
+	h.mu.Unlock()
+	if !webActive {
+		return fmt.Errorf("hybrid web CDP session not yet active")
+	}
+	return h.web.StartHAR(ctx)
+}
+
+// StopHAR delegates HAR recording stop to BrowserDriver.
+func (h *HybridElectronBridge) StopHAR(ctx context.Context, harPath string) error {
+	return h.web.StopHAR(ctx, harPath)
+}
+
+// Screenshot captures from BrowserDriver when web CDP is active, otherwise falls back to DesktopDriver.
+func (h *HybridElectronBridge) Screenshot(ctx context.Context, path string, annotate bool) error {
+	h.mu.Lock()
+	webActive := h.cdpConnected || h.webOpened
+	h.mu.Unlock()
+	if webActive {
+		if err := h.web.Screenshot(ctx, path, annotate); err == nil {
+			return nil
+		}
+	}
+	return h.desktop.DesktopScreenshot(ctx, path)
+}
+
+// CompactSnapshot captures from BrowserDriver when web CDP is active, otherwise falls back to DesktopDriver.
+func (h *HybridElectronBridge) CompactSnapshot(ctx context.Context) (string, error) {
+	return h.Snapshot(ctx)
+}
+
+// DiffSnapshot delegates structural diffing to BrowserDriver.
+func (h *HybridElectronBridge) DiffSnapshot(ctx context.Context, baselinePath string) (string, error) {
+	return h.web.DiffSnapshot(ctx, baselinePath)
+}
+
+// ElementBox delegates bounding-box lookup for secret masking to BrowserDriver.
+func (h *HybridElectronBridge) ElementBox(ctx context.Context, target spec.Target) (Box, bool, error) {
+	return h.web.ElementBox(ctx, target)
+}
+
+// ViewportScale delegates devicePixelRatio queries to BrowserDriver.
+func (h *HybridElectronBridge) ViewportScale(ctx context.Context) (float64, error) {
+	return h.web.ViewportScale(ctx)
+}
+
 var (
 	_ Driver                    = (*DesktopDriver)(nil)
 	_ ConfigurableSessionDriver = (*DesktopDriver)(nil)
 	_ DesktopProbe              = (*DesktopDriver)(nil)
+	_ DesktopPropertyProbe      = (*DesktopDriver)(nil)
 
 	_ Driver                    = (*HybridElectronBridge)(nil)
 	_ MultiTargetDriver         = (*HybridElectronBridge)(nil)
@@ -319,4 +407,5 @@ var (
 	_ WebProbe                  = (*HybridElectronBridge)(nil)
 	_ ExtendedWebProbe          = (*HybridElectronBridge)(nil)
 	_ DesktopProbe              = (*HybridElectronBridge)(nil)
+	_ DesktopPropertyProbe      = (*HybridElectronBridge)(nil)
 )

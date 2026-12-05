@@ -29,6 +29,7 @@ const SafeParallelCap = 4
 
 // RunConfig carries per-spec runtime options passed to RunnerFactory.
 type RunConfig struct {
+	Driver         string
 	Env            string
 	BaseURL        string
 	AllowedDomains []string
@@ -41,6 +42,7 @@ type RunConfig struct {
 	StrictSoft     bool
 	EvidenceDir    string
 	BrowserBinary  string
+	DesktopBinary  string
 	VerifierRouter *model.RoleRouter
 }
 
@@ -215,18 +217,24 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		return ExitConfigOrInfra
 	}
 
-	var browserBin string
+	var browserBin, desktopBin string
 	if deps.RunnerFactory == nil {
-		resolved, lookErr := deps.LookPath("agent-browser")
-		if lookErr != nil || resolved == "" {
+		var needsWeb, needsDesktop bool
+		for _, item := range loaded {
+			w, d := driverRequirements(item.spec.Driver)
+			needsWeb = needsWeb || w
+			needsDesktop = needsDesktop || d
+		}
+		var bErr error
+		browserBin, desktopBin, bErr = resolveDriverBinaries(deps.LookPath, needsWeb, needsDesktop)
+		if bErr != nil {
 			if *jsonOut {
 				rep := RunReport{AllPassed: false}
 				_ = writeJSON(stdout, rep)
 			}
-			fmt.Fprintln(stderr, "missing required driver: agent-browser not found on PATH (install: npm install -g agent-browser)")
+			fmt.Fprintln(stderr, bErr.Error())
 			return ExitConfigOrInfra
 		}
-		browserBin = resolved
 	}
 
 	started := time.Now()
@@ -243,7 +251,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	factory := deps.RunnerFactory
 	if factory == nil {
-		factory = defaultBrowserRunnerFactory
+		factory = defaultRunnerFactory
 	}
 
 	stepTimeout := time.Duration(*timeoutMS) * time.Millisecond
@@ -274,6 +282,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		item := loaded[idx]
 		sid := buildSessionIDWithStamp(*session, runStamp, idx, len(loaded))
 		cfg := RunConfig{
+			Driver:         item.spec.Driver,
 			Env:            resolvedEnv,
 			BaseURL:        trimmedBaseURL,
 			AllowedDomains: append([]string(nil), cliAllowedDomains...),
@@ -286,6 +295,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			StrictSoft:     *strictSoft,
 			EvidenceDir:    trimmedEvidenceDir,
 			BrowserBinary:  browserBin,
+			DesktopBinary:  desktopBin,
 			VerifierRouter: verifierRouter,
 		}
 		r, rErr := factory(cfg)
@@ -698,15 +708,87 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	return ExitOK
 }
 
-func defaultBrowserRunnerFactory(cfg RunConfig) (runner.Runner, error) {
-	drv := driver.NewBrowserDriver(
-		driver.WithBinary(cfg.BrowserBinary),
-		driver.WithHeaded(cfg.Headed),
-		driver.WithDefaultTimeout(cfg.Timeout),
-	)
-	ver := verifier.NewHardVerifier(drv, verifier.HardOptions{
-		Router: cfg.VerifierRouter,
-		Origin: cfg.BaseURL,
+func driverRequirements(drv string) (needsWeb, needsDesktop bool) {
+	switch strings.ToLower(strings.TrimSpace(drv)) {
+	case "", "web":
+		return true, false
+	case "desktop":
+		return false, true
+	case "hybrid-electron", "hybrid":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func resolveDriverBinaries(lookPath LookPathFunc, needsWeb, needsDesktop bool) (browserBin, desktopBin string, err error) {
+	if needsWeb {
+		resolved, lookErr := lookPath("agent-browser")
+		if lookErr != nil || resolved == "" {
+			return "", "", fmt.Errorf("missing required driver: agent-browser not found on PATH (install: npm install -g agent-browser)")
+		}
+		browserBin = resolved
+	}
+	if needsDesktop {
+		resolved, lookErr := lookPath("agent-desktop")
+		if lookErr != nil || resolved == "" {
+			return "", "", fmt.Errorf("missing required driver: agent-desktop not found on PATH (install: npm install -g agent-desktop)")
+		}
+		desktopBin = resolved
+	}
+	return browserBin, desktopBin, nil
+}
+
+func defaultRunnerFactory(cfg RunConfig) (runner.Runner, error) {
+	drvKind := strings.ToLower(strings.TrimSpace(cfg.Driver))
+	if drvKind == "" {
+		drvKind = "web"
+	}
+
+	var drv driver.Driver
+	var webProbe driver.WebProbe
+	var desktopProbe driver.DesktopProbe
+
+	switch drvKind {
+	case "web":
+		bd := driver.NewBrowserDriver(
+			driver.WithBinary(cfg.BrowserBinary),
+			driver.WithHeaded(cfg.Headed),
+			driver.WithDefaultTimeout(cfg.Timeout),
+		)
+		drv = bd
+		webProbe = bd
+	case "desktop":
+		dd := driver.NewDesktopDriver(
+			driver.WithDesktopBinary(cfg.DesktopBinary),
+			driver.WithDesktopHeaded(cfg.Headed),
+			driver.WithDesktopDefaultTimeout(cfg.Timeout),
+		)
+		drv = dd
+		desktopProbe = dd
+	case "hybrid-electron", "hybrid":
+		dd := driver.NewDesktopDriver(
+			driver.WithDesktopBinary(cfg.DesktopBinary),
+			driver.WithDesktopHeaded(cfg.Headed),
+			driver.WithDesktopDefaultTimeout(cfg.Timeout),
+		)
+		bd := driver.NewBrowserDriver(
+			driver.WithBinary(cfg.BrowserBinary),
+			driver.WithHeaded(cfg.Headed),
+			driver.WithDefaultTimeout(cfg.Timeout),
+		)
+		hb := driver.NewHybridElectronBridge(dd, bd)
+		drv = hb
+		webProbe = hb
+		desktopProbe = hb
+	default:
+		return nil, fmt.Errorf("unsupported driver %q (expected web, desktop, or hybrid-electron)", cfg.Driver)
+	}
+
+	ver := verifier.NewHardVerifier(webProbe, verifier.HardOptions{
+		Router:       cfg.VerifierRouter,
+		Origin:       cfg.BaseURL,
+		DesktopProbe: desktopProbe,
 	})
 	r := runner.NewDeterministicRunner(drv, ver, runner.Options{
 		SessionID:      cfg.SessionID,
@@ -722,6 +804,13 @@ func defaultBrowserRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 		DefaultTimeout: cfg.Timeout,
 	})
 	return r, nil
+}
+
+func defaultBrowserRunnerFactory(cfg RunConfig) (runner.Runner, error) {
+	if strings.TrimSpace(cfg.Driver) == "" {
+		cfg.Driver = "web"
+	}
+	return defaultRunnerFactory(cfg)
 }
 
 func expandSpecPaths(patterns []string) ([]string, error) {

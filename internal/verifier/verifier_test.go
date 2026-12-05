@@ -482,3 +482,121 @@ func TestSoftJudgesRole03Role04GatingAndDisagreement(t *testing.T) {
 		}
 	})
 }
+
+type stubDesktopProbe struct {
+	windowFound  bool
+	surfaceFound bool
+	notifText    string
+	props        map[string]string
+}
+
+func (s *stubDesktopProbe) WindowExists(context.Context, string) (bool, error) {
+	return s.windowFound, nil
+}
+func (s *stubDesktopProbe) SurfacePresent(context.Context, string) (bool, error) {
+	return s.surfaceFound, nil
+}
+func (s *stubDesktopProbe) NotificationText(context.Context) (string, error) {
+	return s.notifText, nil
+}
+func (s *stubDesktopProbe) DesktopProperty(_ context.Context, _ spec.Target, property string) (string, error) {
+	return s.props[property], nil
+}
+
+func TestDesktopHardAssertionsAndDesktopProp(t *testing.T) {
+	dp := &stubDesktopProbe{
+		windowFound:  true,
+		surfaceFound: true,
+		notifText:    "Exported invoice-test.pdf",
+		props: map[string]string{
+			"checked": "true",
+			"enabled": "true",
+			"value":   "invoice-test.pdf",
+		},
+	}
+	v := NewHardVerifier(nil, HardOptions{
+		PollTimeout:  80 * time.Millisecond,
+		PollInterval: 10 * time.Millisecond,
+		DesktopProbe: dp,
+	})
+	ctx := context.Background()
+	target := &spec.Target{Primary: spec.Locator{By: "desktop_role_name", Role: "textfield", Name: "Save As:"}}
+
+	cases := []struct {
+		name      string
+		assertion spec.Assertion
+		want      Verdict
+	}{
+		{
+			name:      "desktop_window_exists_pass",
+			assertion: spec.Assertion{ID: "a1", Mode: "hard", Kind: "desktop_window_exists", Expected: "AcmeNotes"},
+			want:      VerdictPass,
+		},
+		{
+			name:      "desktop_surface_present_pass",
+			assertion: spec.Assertion{ID: "a2", Mode: "hard", Kind: "desktop_surface_present", Expected: "sheet"},
+			want:      VerdictPass,
+		},
+		{
+			name:      "desktop_notification_text_pass",
+			assertion: spec.Assertion{ID: "a3", Mode: "hard", Kind: "desktop_notification_text", Expected: "invoice-test.pdf"},
+			want:      VerdictPass,
+		},
+		{
+			name: "desktop_prop_map_bool_pass",
+			assertion: spec.Assertion{
+				ID:       "a4",
+				Mode:     "hard",
+				Kind:     "desktop_prop",
+				Target:   target,
+				Expected: map[string]any{"property": "checked", "value": true},
+			},
+			want: VerdictPass,
+		},
+		{
+			name: "desktop_prop_shorthand_pass",
+			assertion: spec.Assertion{
+				ID:       "a5",
+				Mode:     "hard",
+				Kind:     "desktop_prop",
+				Target:   target,
+				Expected: "enabled=true",
+			},
+			want: VerdictPass,
+		},
+		{
+			name: "desktop_prop_contains_pass",
+			assertion: spec.Assertion{
+				ID:       "a6",
+				Mode:     "hard",
+				Kind:     "desktop_prop",
+				Target:   target,
+				Expected: map[string]any{"property": "value", "contains": "invoice-test"},
+			},
+			want: VerdictPass,
+		},
+		{
+			name: "desktop_prop_mismatch_fails",
+			assertion: spec.Assertion{
+				ID:       "a7",
+				Mode:     "hard",
+				Kind:     "desktop_prop",
+				Target:   target,
+				Expected: map[string]any{"property": "value", "value": "other.pdf"},
+			},
+			want: VerdictFail,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := v.EvaluateHard(ctx, tc.assertion)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Verdict != tc.want || res.CostUSD != 0 {
+				t.Fatalf("expected verdict=%s cost=0, got %+v", tc.want, res)
+			}
+		})
+	}
+}

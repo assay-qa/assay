@@ -342,3 +342,160 @@ func TestPruneRuns(t *testing.T) {
 		t.Fatalf("expected 2 remaining runs, got %d", len(entries))
 	}
 }
+
+type mockDesktopCaptureDriver struct {
+	videoMeta driver.DesktopVideoMetadata
+	snapshot  driver.DesktopEvidenceSnapshot
+}
+
+func (m *mockDesktopCaptureDriver) StartDesktopVideo(_ context.Context, videoPath string) (driver.DesktopVideoMetadata, error) {
+	meta := m.videoMeta
+	if meta.Available && meta.Path == "" {
+		meta.Path = videoPath
+	}
+	return meta, nil
+}
+
+func (m *mockDesktopCaptureDriver) CollectDesktopEvidence(context.Context) (driver.DesktopEvidenceSnapshot, error) {
+	return m.snapshot, nil
+}
+
+func (m *mockDesktopCaptureDriver) DesktopScreenshot(_ context.Context, path string) error {
+	img := image.NewRGBA(image.Rect(0, 0, 40, 30))
+	draw.Draw(img, img.Bounds(), image.NewUniform(color.RGBA{R: 240, G: 240, B: 240, A: 255}), image.Point{}, draw.Src)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return png.Encode(f, img)
+}
+
+func TestCollectorDesktopTraceAndVideoMetadata(t *testing.T) {
+	t.Run("persists_scrubbed_desktop_trace_and_aligned_video_metadata", func(t *testing.T) {
+		baseDir := t.TempDir()
+		deskDrv := &mockDesktopCaptureDriver{
+			videoMeta: driver.DesktopVideoMetadata{
+				Available:    true,
+				Codec:        "vp8",
+				Framerate:    15,
+				SpawnEpochMS: 1000,
+				PTS0EpochMS:  1000,
+			},
+			snapshot: driver.DesktopEvidenceSnapshot{
+				TraceEvents: []driver.TraceEvent{
+					{
+						Event:   "click",
+						Command: "click @s1:e2",
+						EpochMS: 1450,
+						StepID:  "step_1",
+						Raw: map[string]any{
+							"authorization": "Bearer sk_live_assay_9999",
+							"surface":       "sheet",
+						},
+					},
+				},
+				AlignedTrace: []driver.AlignedTraceEvent{
+					{
+						Event:         "click",
+						EpochMS:       1450,
+						VideoOffsetMS: 450,
+						InBounds:      true,
+					},
+				},
+				Video: driver.DesktopVideoMetadata{
+					Available:    true,
+					Path:         "video.webm",
+					Codec:        "vp8",
+					Framerate:    15,
+					SpawnEpochMS: 1000,
+					PTS0EpochMS:  1000,
+					StopEpochMS:  2200,
+					DurationMS:   1200,
+				},
+			},
+		}
+
+		c := NewCollector(CollectorOptions{
+			BaseDir:       baseDir,
+			DesktopDriver: deskDrv,
+			RecordVideo:   true,
+		})
+		ctx := context.Background()
+		if err := c.StartRun(ctx, "run_desk_1", "tst_desk"); err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		step := spec.Step{ID: "step_1", Order: 1, Intent: "Click Save", DriverTarget: "desktop", Action: "click"}
+		c.BeforeStep(ctx, step)
+		c.AfterStep(ctx, step, false)
+
+		manifest, manifestPath, err := c.Finalize(ctx, false)
+		if err != nil {
+			t.Fatalf("Finalize: %v", err)
+		}
+		if manifest.DesktopTracePath != "desktop-trace.jsonl" || manifest.VideoPath != "video.webm" {
+			t.Fatalf("expected desktopTracePath & videoPath, got %+v", manifest)
+		}
+		if manifest.DesktopVideo == nil || !manifest.DesktopVideo.Available || manifest.DesktopVideo.AlignedEventsCount != 1 || manifest.DesktopVideo.InBoundsEventsCount != 1 {
+			t.Fatalf("unexpected desktopVideo summary: %+v", manifest.DesktopVideo)
+		}
+		if len(manifest.StepOffsets) != 1 || manifest.StepOffsets[0].ScreenshotPath == "" {
+			t.Fatalf("expected desktop failure screenshot path, got %+v", manifest.StepOffsets)
+		}
+
+		loaded, err := LoadManifest(manifestPath)
+		if err != nil {
+			t.Fatalf("LoadManifest: %v", err)
+		}
+		if loaded.DesktopVideo == nil || loaded.DesktopVideo.DurationMS != 1200 {
+			t.Fatalf("unexpected loaded desktopVideo: %+v", loaded.DesktopVideo)
+		}
+
+		traceBytes, err := os.ReadFile(filepath.Join(filepath.Dir(manifestPath), "desktop-trace.jsonl"))
+		if err != nil {
+			t.Fatalf("read desktop-trace.jsonl: %v", err)
+		}
+		traceStr := string(traceBytes)
+		assertZeroCanaryLeaks(t, traceStr)
+		if !strings.Contains(traceStr, `"videoOffsetMs":450`) || !strings.Contains(traceStr, `"inBounds":true`) {
+			t.Fatalf("expected aligned trace offsets in desktop-trace.jsonl, got %s", traceStr)
+		}
+	})
+
+	t.Run("missing_ffmpeg_records_degraded_warning_in_manifest", func(t *testing.T) {
+		deskDrv := &mockDesktopCaptureDriver{
+			videoMeta: driver.DesktopVideoMetadata{
+				Available: false,
+				Warning:   "optional ffmpeg binary \"ffmpeg\" not found; desktop video recording skipped",
+			},
+			snapshot: driver.DesktopEvidenceSnapshot{
+				Video: driver.DesktopVideoMetadata{
+					Available: false,
+					Warning:   "optional ffmpeg binary \"ffmpeg\" not found; desktop video recording skipped",
+				},
+			},
+		}
+		c := NewCollector(CollectorOptions{
+			BaseDir:       t.TempDir(),
+			DesktopDriver: deskDrv,
+			RecordVideo:   true,
+		})
+		ctx := context.Background()
+		if err := c.StartRun(ctx, "run_desk_noff", "tst_desk"); err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if len(c.Warnings()) == 0 || !strings.Contains(c.Warnings()[0], "ffmpeg") {
+			t.Fatalf("expected ffmpeg warning, got %v", c.Warnings())
+		}
+		manifest, _, err := c.Finalize(ctx, true)
+		if err != nil {
+			t.Fatalf("Finalize: %v", err)
+		}
+		if manifest.DesktopVideo == nil || manifest.DesktopVideo.Available || manifest.VideoPath != "" {
+			t.Fatalf("expected Available=false desktopVideo summary without videoPath, got %+v", manifest)
+		}
+	})
+}

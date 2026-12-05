@@ -889,3 +889,55 @@ func TestStudioCoverageEndpointAuthAndMatrix(t *testing.T) {
 		t.Fatalf("expected 1 coveredPassing and 1 uncovered, got %s", string(body))
 	}
 }
+
+func TestStudioRunsForwardSpecDriverToRunnerFactory(t *testing.T) {
+	workDir := t.TempDir()
+	specDir := filepath.Join(workDir, "tests")
+	if err := os.MkdirAll(specDir, 0o755); err != nil {
+		t.Fatalf("mkdir tests: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(specDir, "desktop.assay.json"), []byte(`{
+  "schemaVersion": "assay.test.v1",
+  "id": "tst_studio_desk",
+  "title": "Desktop smoke",
+  "driver": "desktop",
+  "steps": [{"id":"s1","order":1,"intent":"Launch","driverTarget":"desktop","action":"launch","input":{"app":"SampleApp"}}]
+}`), 0o600); err != nil {
+		t.Fatalf("write desktop spec: %v", err)
+	}
+
+	var seenDriver string
+	srv := startTestStudioServer(t, Config{
+		WorkDir: workDir,
+		RunnerFactory: func(cfg RunConfig) (runner.Runner, error) {
+			seenDriver = cfg.Driver
+			return &stubStudioRunner{
+				fn: func(_ context.Context, _ *spec.TestSpec) (runner.RunResult, error) {
+					return runner.RunResult{
+						RunID:      "run_studio_desk_1",
+						TestID:     "tst_studio_desk",
+						FinalState: runner.StatePassRecord,
+						Passed:     true,
+						StepsTotal: 1,
+					}, nil
+				},
+			}, nil
+		},
+	})
+
+	client := newAuthenticatedClient(t, srv)
+	req, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/runs", strings.NewReader(`{"specPath":"tests/desktop.assay.json"}`))
+	req.Header.Set("Origin", srv.URL())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/runs failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+	if seenDriver != "desktop" {
+		t.Fatalf("expected RunnerFactory to receive Driver=%q, got %q", "desktop", seenDriver)
+	}
+}

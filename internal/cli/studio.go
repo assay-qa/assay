@@ -73,29 +73,7 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		browserBin, _ = deps.LookPath("agent-browser")
 	}
 
-	studioFactory := func(cfg studio.RunConfig) (runner.Runner, error) {
-		cliCfg := RunConfig{
-			BaseURL:       cfg.BaseURL,
-			Headed:        cfg.Headed,
-			Timeout:       cfg.Timeout,
-			SessionID:     cfg.SessionID,
-			SpecFile:      cfg.SpecFile,
-			SkipSoft:      cfg.SkipSoft,
-			EvidenceDir:   cfg.EvidenceDir,
-			BrowserBinary: browserBin,
-		}
-		if deps.RunnerFactory != nil {
-			return deps.RunnerFactory(cliCfg)
-		}
-		if browserBin == "" {
-			resolved, lookErr := deps.LookPath("agent-browser")
-			if lookErr != nil || resolved == "" {
-				return nil, fmt.Errorf("missing required driver: agent-browser not found on PATH")
-			}
-			cliCfg.BrowserBinary = resolved
-		}
-		return defaultBrowserRunnerFactory(cliCfg)
-	}
+	studioFactory := buildStudioRunnerFactory(deps)
 
 	var snapProv studio.SnapshotProvider
 	if strings.TrimSpace(*session) != "" || browserBin != "" {
@@ -142,4 +120,30 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
 	return ExitOK
+}
+
+func buildStudioRunnerFactory(deps Dependencies) studio.RunnerFactory {
+	return func(cfg studio.RunConfig) (runner.Runner, error) {
+		cliCfg := RunConfig{
+			Driver:      cfg.Driver,
+			BaseURL:     cfg.BaseURL,
+			Headed:      cfg.Headed,
+			Timeout:     cfg.Timeout,
+			SessionID:   cfg.SessionID,
+			SpecFile:    cfg.SpecFile,
+			SkipSoft:    cfg.SkipSoft,
+			EvidenceDir: cfg.EvidenceDir,
+		}
+		if deps.RunnerFactory != nil {
+			return deps.RunnerFactory(cliCfg)
+		}
+		needsWeb, needsDesktop := driverRequirements(cfg.Driver)
+		resolvedBrowser, resolvedDesktop, binErr := resolveDriverBinaries(deps.LookPath, needsWeb, needsDesktop)
+		if binErr != nil {
+			return nil, binErr
+		}
+		cliCfg.BrowserBinary = resolvedBrowser
+		cliCfg.DesktopBinary = resolvedDesktop
+		return defaultRunnerFactory(cliCfg)
+	}
 }

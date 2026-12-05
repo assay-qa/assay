@@ -51,6 +51,8 @@ type RunResult struct {
 	SessionID            string       `json:"sessionId,omitempty"`
 	FinalState           State        `json:"finalState"`
 	Passed               bool         `json:"passed"`
+	FlakyPass            bool         `json:"flakyPass,omitempty"`
+	TestRetriesUsed      int          `json:"testRetriesUsed,omitempty"`
 	NeedsReview          bool         `json:"needsReview,omitempty"`
 	AIAssisted           bool         `json:"aiAssisted,omitempty"`
 	LLMCalls             int          `json:"llmCalls"`

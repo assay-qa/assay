@@ -293,6 +293,11 @@ func (h *HybridElectronBridge) DiffScreenshot(ctx context.Context, baselinePath 
 	return h.web.DiffScreenshot(ctx, baselinePath, threshold)
 }
 
+// WebVitals delegates Core Web Vitals measurement to BrowserDriver.
+func (h *HybridElectronBridge) WebVitals(ctx context.Context) (WebVitals, error) {
+	return h.web.WebVitals(ctx)
+}
+
 // WindowExists delegates desktop window existence assertions to DesktopDriver.
 func (h *HybridElectronBridge) WindowExists(ctx context.Context, appOrTitle string) (bool, error) {
 	return h.desktop.WindowExists(ctx, appOrTitle)
@@ -406,6 +411,8 @@ var (
 	_ ConfigurableSessionDriver = (*HybridElectronBridge)(nil)
 	_ WebProbe                  = (*HybridElectronBridge)(nil)
 	_ ExtendedWebProbe          = (*HybridElectronBridge)(nil)
+	_ VitalsProbe               = (*BrowserDriver)(nil)
+	_ VitalsProbe               = (*HybridElectronBridge)(nil)
 	_ DesktopProbe              = (*HybridElectronBridge)(nil)
 	_ DesktopPropertyProbe      = (*HybridElectronBridge)(nil)
 )

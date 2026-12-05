@@ -502,3 +502,67 @@ func TestDeterministicRunnerHybridElectronExampleSpec(t *testing.T) {
 		t.Fatalf("expected deterministic hybrid example pass ($0 LLM), got %+v", res)
 	}
 }
+
+func TestRunnerStopAtStepByIDAndNumberAndInvalid(t *testing.T) {
+	steps := []spec.Step{
+		{ID: "step_1", Order: 1, Intent: "Open", DriverTarget: "web", Action: "open"},
+		{ID: "step_2", Order: 2, Intent: "Fill", DriverTarget: "web", Action: "fill"},
+		{ID: "step_3", Order: 3, Intent: "Click", DriverTarget: "web", Action: "click"},
+	}
+
+	t.Run("stop_by_id", func(t *testing.T) {
+		var executed []string
+		drv := &mockDriver{
+			execFn: func(_ context.Context, step spec.Step, _ int) (driver.ActionResult, error) {
+				executed = append(executed, step.ID)
+				return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+			},
+		}
+		r := NewDeterministicRunner(drv, &mockVerifier{}, Options{RetryBackoff: time.Millisecond, StopAtStep: "step_2"})
+		res, err := r.Execute(context.Background(), baseSpec(steps))
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if !res.Passed || res.FinalState != StatePassRecord || res.StepsTotal != 2 || res.StepsPassed != 2 {
+			t.Fatalf("expected 2-step pass, got %+v", res)
+		}
+		if len(executed) != 2 || executed[0] != "step_1" || executed[1] != "step_2" {
+			t.Fatalf("expected steps [step_1 step_2], got %v", executed)
+		}
+	})
+
+	t.Run("stop_by_1_based_number", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+			},
+		}
+		r := NewDeterministicRunner(drv, &mockVerifier{}, Options{RetryBackoff: time.Millisecond, StopAtStep: "2"})
+		res, err := r.Execute(context.Background(), baseSpec(steps))
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if !res.Passed || res.StepsTotal != 2 || res.StepsPassed != 2 || drv.execCalled.Load() != 2 {
+			t.Fatalf("expected 2 steps executed, got %+v (execCalled=%d)", res, drv.execCalled.Load())
+		}
+	})
+
+	t.Run("unknown_step_aborts", func(t *testing.T) {
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{OK: true}, nil
+			},
+		}
+		r := NewDeterministicRunner(drv, &mockVerifier{}, Options{RetryBackoff: time.Millisecond, StopAtStep: "step_missing"})
+		res, err := r.Execute(context.Background(), baseSpec(steps))
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		if res.Passed || res.FinalState != StateAborted || res.ErrorCode != "ASY-SCHEMA-001" {
+			t.Fatalf("expected StateAborted/ASY-SCHEMA-001, got %+v", res)
+		}
+		if drv.execCalled.Load() != 0 {
+			t.Fatalf("expected 0 steps executed on invalid StopAtStep, got %d", drv.execCalled.Load())
+		}
+	})
+}

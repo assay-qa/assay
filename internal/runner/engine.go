@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +48,7 @@ type Options struct {
 	DefaultTimeout   time.Duration
 	ProbeTimeout     time.Duration
 	RetryBackoff     time.Duration
+	StopAtStep       string
 }
 
 // DeterministicRunner executes assay.test.v1 specs using the TSD-MOD-04 state machine ($0 LLM on Hard passes).
@@ -228,6 +230,16 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		}()
 	}
 
+	stepsToRun, stepErr := resolveStepsUntil(s.Steps, r.opts.StopAtStep)
+	if stepErr != nil {
+		out.FinalState = StateAborted
+		out.ErrorCode = "ASY-SCHEMA-001"
+		out.Error = stepErr.Error()
+		out.DurationMS = time.Since(started).Milliseconds()
+		return out, nil
+	}
+	out.StepsTotal = len(stepsToRun)
+
 	maxRetries := defaultMaxStepRetry
 	if s.Budget != nil {
 		maxRetries = s.Budget.MaxStepRetries
@@ -236,7 +248,7 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 	consecutiveTimeouts := 0
 	anyNeedsReview := false
 	firstReviewError := ""
-	for _, step := range s.Steps {
+	for _, step := range stepsToRun {
 		if rec != nil {
 			rec.BeforeStep(ctx, step)
 		}
@@ -582,4 +594,27 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+func resolveStepsUntil(steps []spec.Step, stopAt string) ([]spec.Step, error) {
+	trimmed := strings.TrimSpace(stopAt)
+	if trimmed == "" {
+		return steps, nil
+	}
+	for i, st := range steps {
+		if st.ID == trimmed {
+			return steps[:i+1], nil
+		}
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 {
+		for i, st := range steps {
+			if st.Order == n {
+				return steps[:i+1], nil
+			}
+		}
+		if n <= len(steps) {
+			return steps[:n], nil
+		}
+	}
+	return nil, fmt.Errorf("step target %q not found in spec (steps=%d)", trimmed, len(steps))
 }

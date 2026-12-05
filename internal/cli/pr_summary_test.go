@@ -153,8 +153,8 @@ func TestPRSummaryMarkdownFailingWithTriageAndCoverage(t *testing.T) {
 		"`[PRODUCT_BUG]`",
 		"`tst_flaky_ac3` (quarantined)",
 		"`[FLAKE]`",
-		"fail.assay.json --base-url https://staging.example.com",
-		"flaky.assay.json --base-url https://staging.example.com",
+		"fail.assay.json --base-url https://staging.example.com --step s2",
+		"flaky.assay.json --base-url https://staging.example.com --step s1",
 	}
 	for _, want := range expectedSnippets {
 		if !strings.Contains(md, want) {
@@ -256,6 +256,55 @@ func TestPRSummaryMarkdownAllPassedAndQuarantinedOnly(t *testing.T) {
 			t.Fatalf("expected QUARANTINED failure row, got:\n%s", md)
 		}
 	})
+
+	t.Run("flaky_pass_renders_flaky_status_and_section", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		flakyPassSpec := writeValidSpecFixture(t, tmpDir, "flaky-pass.assay.json", "tst_fp_01", []string{"CHK-3#AC-1"})
+		summaryPath := filepath.Join(tmpDir, "flaky-pass.md")
+
+		deps := Dependencies{
+			RunnerFactory: func(RunConfig) (runner.Runner, error) {
+				return &stubRunner{res: runner.RunResult{
+					RunID:           "r_fp",
+					TestID:          "tst_fp_01",
+					FinalState:      runner.StatePassRecord,
+					Passed:          true,
+					FlakyPass:       true,
+					TestRetriesUsed: 1,
+					StepsPassed:     1,
+					StepsTotal:      1,
+				}}, nil
+			},
+		}
+
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{
+			"run",
+			"--retries", "1",
+			"--pr-summary", summaryPath,
+			"--json",
+			flakyPassSpec,
+		}, &out, &errBuf, deps)
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 for FLAKY_PASS, got %d (stderr=%s)", code, errBuf.String())
+		}
+
+		mdBytes, err := os.ReadFile(summaryPath)
+		if err != nil {
+			t.Fatalf("read summary: %v", err)
+		}
+		md := string(mdBytes)
+		for _, want := range []string{
+			"## Assay QA Summary — FLAKY_PASS",
+			"1 (1 flaky)",
+			"### Flaky Passes",
+			"`tst_fp_01`: `FLAKY_PASS` (recovered after 1 retry(s))",
+		} {
+			if !strings.Contains(md, want) {
+				t.Errorf("expected %q in FLAKY_PASS summary:\n%s", want, md)
+			}
+		}
+	})
 }
 
 func TestActionYAMLContract(t *testing.T) {
@@ -280,6 +329,9 @@ func TestActionYAMLContract(t *testing.T) {
 		"triage-on-fail":  "true",
 		"post-pr-comment": "true",
 		"api-key-secret":  "",
+		"allowed-domains": "",
+		"action-policy":   "",
+		"retries":         "0",
 	}
 	for name, wantDefault := range requiredInputs {
 		meta, ok := sections.inputs[name]
@@ -312,6 +364,10 @@ func TestActionYAMLContract(t *testing.T) {
 	requiredContractSnippets := []string{
 		"--pr-summary",
 		"--evidence-dir",
+		"--env",
+		"--allowed-domains",
+		"--action-policy",
+		"--retries",
 		"actions/upload-artifact@v4",
 		"steps.run.outputs.evidence-artifact-name",
 		"actions/github-script@v7",

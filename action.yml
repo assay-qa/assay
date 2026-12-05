@@ -46,6 +46,18 @@ inputs:
     description: 'Fail run when any soft assertion resolves to NEEDS_REVIEW'
     required: false
     default: 'false'
+  allowed-domains:
+    description: 'Comma-separated domain allowlist (required when env is production)'
+    required: false
+    default: ''
+  action-policy:
+    description: 'Action policy preset (read-only, production) or JSON file path'
+    required: false
+    default: ''
+  retries:
+    description: 'Optional test-level retries on failure (recovered runs are marked FLAKY_PASS)'
+    required: false
+    default: '0'
   evidence-artifact-name:
     description: 'Optional workflow artifact name for uploaded Evidence Bundles'
     required: false
@@ -103,6 +115,9 @@ runs:
         INPUT_CONFIG: ${{ inputs.config }}
         INPUT_ALLOW_QUARANTINED_PASS: ${{ inputs.allow-quarantined-pass }}
         INPUT_STRICT_SOFT: ${{ inputs.strict-soft }}
+        INPUT_ALLOWED_DOMAINS: ${{ inputs.allowed-domains }}
+        INPUT_ACTION_POLICY: ${{ inputs.action-policy }}
+        INPUT_RETRIES: ${{ inputs.retries }}
         INPUT_EVIDENCE_ARTIFACT_NAME: ${{ inputs.evidence-artifact-name }}
       run: |
         set -euo pipefail
@@ -140,8 +155,20 @@ runs:
           --json
         )
 
+        if [[ -n "${INPUT_ENV}" ]]; then
+          CMD+=(--env "${INPUT_ENV}")
+        fi
         if [[ -n "${INPUT_BASE_URL}" ]]; then
           CMD+=(--base-url "${INPUT_BASE_URL}")
+        fi
+        if [[ -n "${INPUT_ALLOWED_DOMAINS}" ]]; then
+          CMD+=(--allowed-domains "${INPUT_ALLOWED_DOMAINS}")
+        fi
+        if [[ -n "${INPUT_ACTION_POLICY}" ]]; then
+          CMD+=(--action-policy "${INPUT_ACTION_POLICY}")
+        fi
+        if [[ -n "${INPUT_RETRIES}" ]] && [[ "${INPUT_RETRIES}" != "0" ]]; then
+          CMD+=(--retries "${INPUT_RETRIES}")
         fi
         if [[ "${INPUT_TRIAGE_ON_FAIL}" == "true" ]]; then
           CMD+=(--triage)

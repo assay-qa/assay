@@ -1,6 +1,8 @@
 import type {
   ApprovalItem,
   ApproverRole,
+  BugFilingRequest,
+  BugFilingResult,
   CoverageResponse,
   ExploreRequest,
   ExploreResponse,
@@ -163,6 +165,13 @@ export async function generateSpec(params: GenerateRequest): Promise<GenerateRes
 
 export async function exploreSite(params: ExploreRequest): Promise<ExploreResponse> {
   return apiFetch('/api/v1/explore', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function fileBugTicket(params: BugFilingRequest): Promise<BugFilingResult> {
+  return apiFetch('/api/v1/integrations/bugs', {
     method: 'POST',
     body: JSON.stringify(params),
   });

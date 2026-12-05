@@ -19,6 +19,7 @@ import (
 	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
@@ -56,6 +57,8 @@ func (s *Server) routeAuthenticatedAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleGenerate(w, r)
 	case path == "/api/v1/explore" && r.Method == http.MethodPost:
 		s.handleExplore(w, r)
+	case path == "/api/v1/integrations/bugs" && r.Method == http.MethodPost:
+		s.handleCreateBug(w, r)
 	case path == "/api/v1/coverage" && r.Method == http.MethodGet:
 		s.handleCoverage(w, r)
 	default:
@@ -790,6 +793,78 @@ func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, "ASY-EXPLORE-ERR", expErr.Error())
+		return
+	}
+
+	writeJSONResponse(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCreateBug(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RunID    string   `json:"runId"`
+		Provider string   `json:"provider,omitempty"`
+		DryRun   bool     `json:"dryRun,omitempty"`
+		Labels   []string `json:"labels,omitempty"`
+	}
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128<<10))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", err.Error())
+		return
+	}
+	if err := json.Unmarshal(rawBody, &body); err != nil || strings.TrimSpace(body.RunID) == "" {
+		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", "runId is required")
+		return
+	}
+
+	rec := s.lookupRun(strings.TrimSpace(body.RunID))
+	if rec == nil {
+		writeJSONError(w, http.StatusNotFound, "ASY-STUDIO-NOT_FOUND", fmt.Sprintf("unknown runId %q", body.RunID))
+		return
+	}
+
+	var triageRep *triage.Report
+	if len(rec.Triage) > 0 {
+		for _, outcome := range rec.Triage {
+			cp := outcome.Report
+			triageRep = &cp
+			break
+		}
+	}
+
+	failingStepID := ""
+	for _, st := range rec.Result.Steps {
+		if !st.Passed {
+			failingStepID = st.StepID
+			break
+		}
+	}
+
+	cfg := integrations.LoadTrackerConfigFromEnv()
+	if s.cfg.TrackerConfig != nil {
+		cfg = *s.cfg.TrackerConfig
+	}
+
+	res, fileErr := integrations.FileBug(r.Context(), integrations.BugFilingRequest{
+		Provider:      strings.TrimSpace(body.Provider),
+		RunID:         rec.RunID,
+		TestID:        rec.TestID,
+		SpecFile:      rec.SpecFile,
+		BaseURL:       rec.BaseURL,
+		FailingStepID: failingStepID,
+		ErrorCode:     rec.Result.ErrorCode,
+		ErrorMessage:  rec.Result.Error,
+		Triage:        triageRep,
+		BundleDir:     rec.BundleDir,
+		Labels:        body.Labels,
+		DryRun:        body.DryRun,
+	}, cfg, s.cfg.IntegrationsHTTPClient)
+	if fileErr != nil {
+		var cErr *integrations.ConfigError
+		if errors.As(fileErr, &cErr) {
+			writeJSONError(w, http.StatusBadRequest, cErr.Code, cErr.Message)
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, "ASY-INT-ERR", fileErr.Error())
 		return
 	}
 

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { ApprovalItem, RunRecord } from '../types/assay';
-import { evidenceArtifactURL, fetchEvidenceText } from '../lib/api';
+import type { ApprovalItem, BugFilingResult, RunRecord } from '../types/assay';
+import { APIError, evidenceArtifactURL, fetchEvidenceText, fileBugTicket } from '../lib/api';
 
 interface EvidenceTriageViewProps {
   runs: RunRecord[];
@@ -24,8 +24,17 @@ export function EvidenceTriageView({
   const [diffText, setDiffText] = useState('');
   const [consoleText, setConsoleText] = useState('');
   const [harText, setHarText] = useState('');
+  const [bugProvider, setBugProvider] = useState<'jira' | 'linear'>('jira');
+  const [bugBusy, setBugBusy] = useState(false);
+  const [bugResult, setBugResult] = useState<BugFilingResult | null>(null);
+  const [bugError, setBugError] = useState<string | null>(null);
 
   const run = selectedRun ?? runs[0] ?? null;
+
+  useEffect(() => {
+    setBugResult(null);
+    setBugError(null);
+  }, [run?.runId]);
   const manifest = run?.manifest;
   const stepOffsets = manifest?.stepOffsets ?? [];
   const activeOffset = stepOffsets[selectedStepIdx] ?? stepOffsets[stepOffsets.length - 1];
@@ -239,8 +248,70 @@ export function EvidenceTriageView({
               </div>
 
               {triageOutcome.report.category === 'PRODUCT_BUG' ? (
-                <div className="notice-bar error">
-                  <span>Self-Healing Blocked (PRODUCT_BUG): inspect backend logs and file defect.</span>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="notice-bar error">
+                    <span>Self-Healing Blocked (PRODUCT_BUG): inspect backend logs and file defect.</span>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <select
+                      className="select-compact"
+                      aria-label="Issue tracker provider"
+                      value={bugProvider}
+                      onChange={(e) => setBugProvider(e.target.value as 'jira' | 'linear')}
+                    >
+                      <option value="jira">Jira</option>
+                      <option value="linear">Linear</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={bugBusy}
+                      onClick={() => {
+                        void (async () => {
+                          setBugBusy(true);
+                          setBugError(null);
+                          try {
+                            const created = await fileBugTicket({ runId: run.runId, provider: bugProvider });
+                            setBugResult(created);
+                          } catch (err) {
+                            const msg =
+                              err instanceof APIError
+                                ? `${err.errorCode}: ${err.message}`
+                                : err instanceof Error
+                                  ? err.message
+                                  : 'Bug filing failed';
+                            setBugError(msg);
+                          } finally {
+                            setBugBusy(false);
+                          }
+                        })();
+                      }}
+                    >
+                      {bugBusy ? 'Filing Bug...' : 'File Bug to Jira/Linear'}
+                    </button>
+                  </div>
+                  {bugError && (
+                    <div className="notice-bar error" role="alert">
+                      <span>{bugError}</span>
+                    </div>
+                  )}
+                  {bugResult && (
+                    <div className="notice-bar" role="status">
+                      <span>
+                        Filed <strong>{bugResult.issueKey || bugResult.issueId || bugResult.provider}</strong>
+                        {bugResult.issueUrl ? (
+                          <>
+                            {' '}
+                            (
+                            <a href={bugResult.issueUrl} target="_blank" rel="noreferrer">
+                              {bugResult.issueUrl}
+                            </a>
+                            )
+                          </>
+                        ) : null}
+                      </span>
+                    </div>
+                  )}
                 </div>
               ) : linkedApproval ? (
                 <button type="button" className="btn-primary" onClick={() => onOpenHealDiff(linkedApproval)}>

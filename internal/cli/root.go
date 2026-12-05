@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/generate"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/version"
@@ -43,9 +45,12 @@ type Dependencies struct {
 	ExploreRouter  *model.RoleRouter
 	ExploreDriver  explore.ExploreDriver
 	EvalRouter     *model.RoleRouter
-	CoverageRouter *model.RoleRouter
-	CoverageSync   coverage.SyncFunc
-	SnapshotSource generate.SnapshotSource
+	CoverageRouter  *model.RoleRouter
+	CoverageSync    coverage.SyncFunc
+	CoveragePush    func(ctx context.Context, matrix coverage.Matrix, provider string) integrations.CoveragePushReport
+	BugHTTPClient   *http.Client
+	SlackHTTPClient *http.Client
+	SnapshotSource  generate.SnapshotSource
 }
 
 // Execute runs the assay CLI with args and returns a canonical exit code (0..3).
@@ -92,6 +97,8 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runExplore(rest, stdout, stderr, deps)
 	case "coverage":
 		return runCoverage(rest, stdout, stderr, deps)
+	case "bug":
+		return runBug(rest, stdout, stderr, deps)
 	case "studio":
 		return runStudio(rest, stdout, stderr, deps)
 	default:
@@ -129,6 +136,7 @@ Usage:
   assay <command> [flags]
 
 Available Commands:
+  bug         File a scrubbed Jira or Linear bug from a failed Evidence Bundle (PRD-020)
   coverage    Compute AC coverage matrix (ROLE-07, acRefs, FlakeStore)
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
   eval        Run the Golden Model Evaluation Harness (Macro-F1, safety gate, cost)

@@ -17,6 +17,7 @@ import (
 	"github.com/assay-qa/assay/internal/coverage"
 	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
@@ -65,10 +66,11 @@ type RunReport struct {
 	TotalCostUSD           float64                         `json:"totalCostUsd"`
 	DurationMS             int64                           `json:"durationMs"`
 	Warnings               []string                        `json:"warnings,omitempty"`
-	Results                []runner.RunResult              `json:"results"`
-	TriageResults          map[string]triage.TriageOutcome `json:"triageResults,omitempty"`
-	HealDrafts             map[string]heal.HealDraft       `json:"healDrafts,omitempty"`
-	ValidationErrors       []ValidateFileResult            `json:"validationErrors,omitempty"`
+	Results          []runner.RunResult                `json:"results"`
+	TriageResults    map[string]triage.TriageOutcome   `json:"triageResults,omitempty"`
+	HealDrafts       map[string]heal.HealDraft         `json:"healDrafts,omitempty"`
+	SlackAlerts      *integrations.SlackDispatchResult `json:"slackAlerts,omitempty"`
+	ValidationErrors []ValidateFileResult              `json:"validationErrors,omitempty"`
 }
 
 func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -95,6 +97,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	allowQuarantinedPass := fs.Bool("allow-quarantined-pass", false, "Return exit code 3 when only quarantined tests fail")
 	triageOnFail := fs.Bool("triage", false, "Run ROLE-05 failure triage (with deterministic fallback) on failed specs")
 	healDraft := fs.Bool("heal-draft", false, "Generate approval-gated ROLE-06 self-heal draft (never auto-applies) on UI_DRIFT failures")
+	slackWebhook := fs.String("slack-webhook", "", "Optional Slack Incoming Webhook URL for deduplicated failure/quarantine/approval alerts")
+	slackDedupeStore := fs.String("slack-dedupe-store", "", "Slack alert deduplication cache path (defaults to .assay/slack-dedupe.json)")
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
@@ -406,6 +410,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		flakeStore = triage.NewFileFlakeStore(resolvedFlakePath, triage.DefaultFlakeWindow)
 	}
 	quarantinedSet := make(map[string]bool)
+	newlyQuarantined := make(map[string]float64)
 
 	for _, res := range execResults {
 		report.Results = append(report.Results, res)
@@ -441,6 +446,9 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				})
 				if recErr == nil && rec.Quarantined {
 					isQuarantined = true
+					if !wasQuarantined {
+						newlyQuarantined[res.TestID] = rec.FlakeScore
+					}
 				}
 			}
 			if isQuarantined {
@@ -699,6 +707,25 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		if sErr := WriteSARIFReport(strings.TrimSpace(*sarifPath), report, specByPath); sErr != nil {
 			fmt.Fprintf(stderr, "run: write sarif report: %v\n", sErr)
 			return ExitConfigOrInfra
+		}
+	}
+
+	resolvedSlackURL := strings.TrimSpace(*slackWebhook)
+	if resolvedSlackURL == "" {
+		resolvedSlackURL = strings.TrimSpace(os.Getenv("ASSAY_SLACK_WEBHOOK"))
+	}
+	if resolvedSlackURL != "" {
+		events := collectSlackEvents(report, resolvedEnv, strings.TrimSpace(*baseURL), newlyQuarantined)
+		if len(events) > 0 {
+			dedupePath := strings.TrimSpace(*slackDedupeStore)
+			if dedupePath == "" {
+				dedupePath = filepath.Join(".assay", "slack-dedupe.json")
+			}
+			slackRes := integrations.DispatchSlackAlerts(context.Background(), resolvedSlackURL, events, resolvedEnv, dedupePath, deps.SlackHTTPClient)
+			report.SlackAlerts = &slackRes
+			if slackRes.Warning != "" {
+				report.Warnings = append(report.Warnings, "warning: "+slackRes.Warning)
+			}
 		}
 	}
 

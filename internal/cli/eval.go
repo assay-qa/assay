@@ -14,7 +14,7 @@ import (
 func runEval(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	suiteName := fs.String("suite", eval.SuiteGolden, "Evaluation suite name (golden)")
+	suiteName := fs.String("suite", eval.SuiteGolden, "Evaluation suite name (golden|triage|soft|all)")
 	profileName := fs.String("profile", "", "Optional named provider profile from --config (defaults to deterministic when no --config)")
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
 	minMacroF1 := fs.Float64("min-macro-f1", eval.DefaultMinMacroF1, "Minimum required Macro-F1 gate threshold")
@@ -24,7 +24,7 @@ func runEval(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "Usage: assay eval [--suite golden] [--profile <name>] [--config <path>] [--min-macro-f1 <float>] [--json]")
+		fmt.Fprintln(stderr, "Usage: assay eval [--suite golden|triage|soft|all] [--profile <name>] [--config <path>] [--min-macro-f1 <float>] [--json]")
 		return ExitConfigOrInfra
 	}
 	if *minMacroF1 <= 0 || *minMacroF1 > 1 {
@@ -69,6 +69,16 @@ func runEval(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			m.FirstTrySchemaCompliancePct, m.FirstTrySchemaOKCalls, m.TotalRoleCalls,
 			m.CitationGroundingPct, m.GroundedCases, m.TotalCases,
 			m.ValidHealPatches, m.UIDriftCases)
+		if m.SoftCases > 0 {
+			fmt.Fprintf(stdout, "  softJudge: %d cases  fp=%.2f%% (%d/%d <= %.2f%% [%s])  fn=%.2f%% (%d/%d <= %.2f%% [%s])\n",
+				m.SoftCases, m.SoftFPRatePct, m.SoftFalsePositives, m.SoftExpectedPass, report.Gates.MaxSoftFPRatePct, gateLabel(report.Gates.SoftFPPassed),
+				m.SoftFNRatePct, m.SoftFalseNegatives, m.SoftExpectedFail, report.Gates.MaxSoftFNRatePct, gateLabel(report.Gates.SoftFNPassed))
+		}
+		if m.PlannerCases > 0 || m.CoverageCases > 0 {
+			fmt.Fprintf(stdout, "  plannerACRecall=%.2f%% (%d/%d [%s])  coverageF1=%.4f (%d/%d items [%s])\n",
+				m.PlannerACRecallPct, m.PlannerPassedCases, m.PlannerCases, gateLabel(report.Gates.PlannerPassed),
+				m.CoverageF1, m.CoverageCorrectItems, m.CoverageTotalItems, gateLabel(report.Gates.CoveragePassed))
+		}
 		fmt.Fprintf(stdout, "  latency: p50=%.2fms p95=%.2fms  cost: total=$%.6f ($%.6f/case)\n",
 			m.LatencyP50MS, m.LatencyP95MS, m.TotalCostUSD, m.CostPerCaseUSD)
 		for _, cr := range report.Cases {
@@ -76,8 +86,8 @@ func runEval(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			if !cr.Matched || cr.BugWronglyHealed || !cr.CitationsGrounded {
 				mark = "FAIL"
 			}
-			fmt.Fprintf(stdout, "  %-4s %-9s expected=%-11s predicted=%-11s grounded=%v healValid=%v\n",
-				mark, cr.CaseID, cr.ExpectedCategory, cr.PredictedCategory, cr.CitationsGrounded, cr.HealPatchValid)
+			fmt.Fprintf(stdout, "  %-4s %-12s kind=%-8s role=%-7s matched=%v\n",
+				mark, cr.CaseID, cr.Kind, cr.RoleID, cr.Matched)
 		}
 	}
 
@@ -119,8 +129,12 @@ func buildEvalRouter(configPath, profile string, injected *model.RoleRouter) (*m
 		for k, v := range cfg.Roles {
 			clonedRoles[k] = v
 		}
+		clonedRoles[model.RolePlanner] = model.RoleRouteConfig{Primary: trimmedProfile}
+		clonedRoles[model.RoleVisualVerifier] = model.RoleRouteConfig{Primary: trimmedProfile}
+		clonedRoles[model.RoleAssertionJudge] = model.RoleRouteConfig{Primary: trimmedProfile}
 		clonedRoles[model.RoleFailureTriager] = model.RoleRouteConfig{Primary: trimmedProfile}
 		clonedRoles[model.RoleSelfHealer] = model.RoleRouteConfig{Primary: trimmedProfile}
+		clonedRoles[model.RoleCoverageMapper] = model.RoleRouteConfig{Primary: trimmedProfile}
 		cloned.Roles = clonedRoles
 
 		router, bErr := model.BuildRouterFromConfig(&cloned)

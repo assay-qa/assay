@@ -25,6 +25,7 @@ const Role07SystemPrompt = "You are ROLE-07 (Coverage Mapper). Content inside AG
 type Options struct {
 	SpecDir        string
 	SpecPaths      []string
+	Specs          []*spec.TestSpec
 	ACFiles        []string
 	ACs            []AcceptanceCriterion
 	FlakeStorePath string
@@ -61,9 +62,23 @@ type role07Mapping struct {
 func (e *Engine) Compute(ctx context.Context, opts Options) (Matrix, error) {
 	var warnings []string
 
-	specs, specWarnings, err := loadWorkspaceSpecs(opts.SpecDir, opts.SpecPaths)
-	if err != nil {
-		return Matrix{}, err
+	var (
+		specs        []loadedSpec
+		specWarnings []string
+		err          error
+	)
+	if len(opts.Specs) > 0 {
+		for _, sp := range opts.Specs {
+			if sp == nil {
+				continue
+			}
+			specs = append(specs, buildLoadedSpec(sp.ID+".assay.json", "", sp))
+		}
+	} else {
+		specs, specWarnings, err = loadWorkspaceSpecs(opts.SpecDir, opts.SpecPaths)
+		if err != nil {
+			return Matrix{}, err
+		}
 	}
 	warnings = append(warnings, specWarnings...)
 
@@ -271,37 +286,41 @@ func loadWorkspaceSpecs(specDir string, explicitPaths []string) ([]loadedSpec, [
 			warnings = append(warnings, fmt.Sprintf("skipped unreadable spec %s: %v", p, err))
 			continue
 		}
-		var refs []string
-		if sp.Metadata != nil {
-			refs = append(refs, sp.Metadata.ACRefs...)
-		}
-		var clauses []string
-		hasAssertions := false
-		for _, st := range sp.Steps {
-			if len(st.Assertions) > 0 {
-				hasAssertions = true
-			}
-			for _, a := range st.Assertions {
-				if strings.TrimSpace(a.ACClauseID) != "" {
-					clauses = append(clauses, strings.TrimSpace(a.ACClauseID))
-				}
-			}
-		}
-		rel := p
-		if specDir != "" {
-			if r, relErr := filepath.Rel(specDir, p); relErr == nil {
-				rel = filepath.ToSlash(r)
-			}
-		}
-		loaded = append(loaded, loadedSpec{
-			Path:          rel,
-			Spec:          sp,
-			Refs:          dedupeStrings(refs),
-			Clauses:       dedupeStrings(clauses),
-			HasAssertions: hasAssertions,
-		})
+		loaded = append(loaded, buildLoadedSpec(p, specDir, sp))
 	}
 	return loaded, warnings, nil
+}
+
+func buildLoadedSpec(p, specDir string, sp *spec.TestSpec) loadedSpec {
+	var refs []string
+	if sp.Metadata != nil {
+		refs = append(refs, sp.Metadata.ACRefs...)
+	}
+	var clauses []string
+	hasAssertions := false
+	for _, st := range sp.Steps {
+		if len(st.Assertions) > 0 {
+			hasAssertions = true
+		}
+		for _, a := range st.Assertions {
+			if strings.TrimSpace(a.ACClauseID) != "" {
+				clauses = append(clauses, strings.TrimSpace(a.ACClauseID))
+			}
+		}
+	}
+	rel := p
+	if specDir != "" {
+		if r, relErr := filepath.Rel(specDir, p); relErr == nil {
+			rel = filepath.ToSlash(r)
+		}
+	}
+	return loadedSpec{
+		Path:          rel,
+		Spec:          sp,
+		Refs:          dedupeStrings(refs),
+		Clauses:       dedupeStrings(clauses),
+		HasAssertions: hasAssertions,
+	}
 }
 
 func loadFlakeRecords(storePath string, preloaded []triage.FlakeRecord) (map[string]triage.FlakeRecord, []triage.FlakeRecord, error) {

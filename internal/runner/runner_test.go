@@ -16,7 +16,9 @@ import (
 
 	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/evidence"
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/spec"
+	"github.com/assay-qa/assay/internal/telemetry"
 	"github.com/assay-qa/assay/internal/verifier"
 )
 
@@ -670,4 +672,130 @@ func TestRunnerVisualSoftCapturesMaskedBeforeAndAfter(t *testing.T) {
 	if _, err := os.Stat(afterPath); err != nil {
 		t.Fatalf("expected after.png at %s: %v", afterPath, err)
 	}
+}
+
+type runnerModelSpy struct{}
+
+func (runnerModelSpy) Name() string { return "runner-spy" }
+
+func (runnerModelSpy) CompleteJSON(context.Context, model.RoleRequest) (model.ProviderResponse, error) {
+	return model.ProviderResponse{
+		Provider:  "runner-spy",
+		Model:     "soft-judge-v1",
+		TokensIn:  120,
+		TokensOut: 20,
+		Content:   `{"verdict":"PASS","confidence":0.95,"citedEvidenceIds":["snapshot_current"],"reasoning":"All visual elements aligned"}`,
+	}, nil
+}
+
+func TestRunnerEmitsCorrelatedTraceSpans(t *testing.T) {
+	t.Run("soft_ai_step_correlates_run_step_and_model_spans", func(t *testing.T) {
+		mem := &telemetry.MemoryExporter{}
+		tr, err := telemetry.NewTracer(telemetry.Options{Exporters: []telemetry.Exporter{mem}})
+		if err != nil {
+			t.Fatalf("NewTracer: %v", err)
+		}
+		router := model.NewRoleRouter(model.RouterOptions{
+			Tracer: tr,
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleAssertionJudge: {runnerModelSpy{}},
+			},
+			PricingByProvider: map[string]model.Pricing{
+				"runner-spy": {InputPer1M: 1.0, OutputPer1M: 2.0},
+			},
+		})
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{OK: true, MatchedBy: "primary"}, nil
+			},
+		}
+		ver := verifier.NewHardVerifier(nil, verifier.HardOptions{Router: router})
+		r := NewDeterministicRunner(drv, ver, Options{
+			RunID:        "run_trace_1",
+			RetryBackoff: time.Millisecond,
+			Tracer:       tr,
+		})
+		sp := baseSpec([]spec.Step{{
+			ID: "step_soft_1", Order: 1, Intent: "Verify welcome copy", DriverTarget: "web", Action: "open",
+			Input: &spec.StepInput{URL: "http://127.0.0.1/"},
+			Assertions: []spec.Assertion{
+				{ID: "a_soft", Mode: "soft", Kind: "soft_semantic", Expected: "Welcome message clear"},
+			},
+		}})
+
+		res, err := r.Execute(context.Background(), sp)
+		if err != nil || !res.Passed {
+			t.Fatalf("Execute failed: res=%+v err=%v", res, err)
+		}
+		if err := tr.Shutdown(context.Background()); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+
+		spans := mem.Spans()
+		if len(spans) != 3 {
+			t.Fatalf("expected 3 correlated spans (run, step, model.invoke), got %d: %+v", len(spans), spans)
+		}
+		byName := map[string]telemetry.SpanRecord{}
+		for _, s := range spans {
+			byName[s.Name] = s
+		}
+		runSpan := byName["assay.run"]
+		stepSpan := byName["assay.step"]
+		modelSpan := byName["assay.model.invoke"]
+
+		if runSpan.TraceID == "" || stepSpan.TraceID != runSpan.TraceID || modelSpan.TraceID != runSpan.TraceID {
+			t.Fatalf("traceId mismatch: run=%q step=%q model=%q", runSpan.TraceID, stepSpan.TraceID, modelSpan.TraceID)
+		}
+		if stepSpan.ParentSpanID != runSpan.SpanID || modelSpan.ParentSpanID != stepSpan.SpanID {
+			t.Fatalf("parentSpanId chain broken: run=%q stepParent=%q step=%q modelParent=%q",
+				runSpan.SpanID, stepSpan.ParentSpanID, stepSpan.SpanID, modelSpan.ParentSpanID)
+		}
+		if runSpan.Attributes[telemetry.AttrRunID] != "run_trace_1" ||
+			runSpan.Attributes[telemetry.AttrDriver] != "web" ||
+			runSpan.Attributes[telemetry.AttrAIInvoked] != true {
+			t.Fatalf("unexpected run span attrs: %+v", runSpan.Attributes)
+		}
+		if stepSpan.Attributes[telemetry.AttrStepID] != "step_soft_1" ||
+			stepSpan.Attributes[telemetry.AttrAIInvoked] != true {
+			t.Fatalf("unexpected step span attrs: %+v", stepSpan.Attributes)
+		}
+	})
+
+	t.Run("hard_only_pass_marks_ai_invoked_false_and_zero_model_spans", func(t *testing.T) {
+		mem := &telemetry.MemoryExporter{}
+		tr, err := telemetry.NewTracer(telemetry.Options{Exporters: []telemetry.Exporter{mem}})
+		if err != nil {
+			t.Fatalf("NewTracer: %v", err)
+		}
+		drv := &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{OK: true}, nil
+			},
+		}
+		r := NewDeterministicRunner(drv, &mockVerifier{}, Options{
+			RunID:        "run_hard_only",
+			RetryBackoff: time.Millisecond,
+			Tracer:       tr,
+		})
+		sp := baseSpec([]spec.Step{{
+			ID: "step_hard", Order: 1, Intent: "Open page", DriverTarget: "web", Action: "open",
+			Input:      &spec.StepInput{URL: "http://127.0.0.1/"},
+			Assertions: []spec.Assertion{{ID: "a1", Mode: "hard", Kind: "url_matches", Expected: "**/"}},
+		}})
+
+		res, err := r.Execute(context.Background(), sp)
+		if err != nil || !res.Passed {
+			t.Fatalf("Execute failed: res=%+v err=%v", res, err)
+		}
+		_ = tr.Shutdown(context.Background())
+
+		for _, spRec := range mem.Spans() {
+			if spRec.Name == "assay.model.invoke" {
+				t.Fatalf("expected zero model spans on hard-only run, got %+v", spRec)
+			}
+			if spRec.Attributes[telemetry.AttrAIInvoked] != false {
+				t.Fatalf("expected ai_invoked=false on %s, got %+v", spRec.Name, spRec.Attributes)
+			}
+		}
+	})
 }

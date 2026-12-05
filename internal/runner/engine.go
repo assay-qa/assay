@@ -13,6 +13,7 @@ import (
 	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/spec"
+	"github.com/assay-qa/assay/internal/telemetry"
 	"github.com/assay-qa/assay/internal/verifier"
 )
 
@@ -54,6 +55,7 @@ type Options struct {
 	ProbeTimeout     time.Duration
 	RetryBackoff     time.Duration
 	StopAtStep       string
+	Tracer           *telemetry.Tracer
 }
 
 // DeterministicRunner executes assay.test.v1 specs using the TSD-MOD-04 state machine ($0 LLM on Hard passes).
@@ -102,6 +104,41 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 	if s != nil {
 		out.TestID = s.ID
 		out.StepsTotal = len(s.Steps)
+	}
+
+	if r.opts.Tracer.Enabled() {
+		drvName := ""
+		if s != nil && s.Driver != "" {
+			drvName = s.Driver
+		} else if r.driver != nil {
+			drvName = string(r.driver.Target())
+		}
+		var runSpan *telemetry.Span
+		ctx, runSpan = r.opts.Tracer.StartSpan(ctx, "assay.run", map[string]any{
+			telemetry.AttrRunID:  runID,
+			telemetry.AttrTestID: out.TestID,
+			telemetry.AttrDriver: drvName,
+		})
+		defer func() {
+			runSpan.SetAttributes(map[string]any{
+				telemetry.AttrAIInvoked:  out.LLMCalls > 0 || out.AIAssisted,
+				telemetry.AttrCostUSD:    out.LLMCostUSD,
+				telemetry.AttrFinalState: string(out.FinalState),
+			})
+			if out.ErrorCode != "" {
+				runSpan.SetAttribute(telemetry.AttrErrorCode, out.ErrorCode)
+			}
+			if out.Passed && retErr == nil {
+				runSpan.SetStatus(telemetry.StatusOK, "")
+			} else {
+				msg := out.Error
+				if msg == "" && retErr != nil {
+					msg = retErr.Error()
+				}
+				runSpan.SetStatus(telemetry.StatusError, msg)
+			}
+			runSpan.End()
+		}()
 	}
 
 	if r.driver == nil || r.verifier == nil {
@@ -257,7 +294,7 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		if rec != nil {
 			rec.BeforeStep(ctx, step)
 		}
-		stepRes, nextState, err := r.executeOneStep(ctx, s, step, maxRetries, &consecutiveTimeouts, rec)
+		stepRes, nextState, err := r.executeOneStep(ctx, runID, s, step, maxRetries, &consecutiveTimeouts, rec)
 		if rec != nil {
 			rec.AfterStep(ctx, step, stepRes.Passed && !stepRes.NeedsReview && err == nil)
 		}
@@ -348,19 +385,59 @@ func (r *DeterministicRunner) resolveEvidenceRecorder() EvidenceRecorder {
 
 func (r *DeterministicRunner) executeOneStep(
 	ctx context.Context,
+	runID string,
 	s *spec.TestSpec,
 	step spec.Step,
 	maxRetries int,
 	consecutiveTimeouts *int,
 	rec EvidenceRecorder,
-) (StepResult, State, error) {
+) (stepRes StepResult, finalStepState State, retErr error) {
 	t0 := time.Now()
-	stepRes := StepResult{
+	stepRes = StepResult{
 		StepID: step.ID,
 		Order:  step.Order,
 		Intent: step.Intent,
 		Action: step.Action,
 		State:  StateObserve,
+	}
+
+	if r.opts.Tracer.Enabled() {
+		var stepSpan *telemetry.Span
+		ctx, stepSpan = r.opts.Tracer.StartSpan(ctx, "assay.step", map[string]any{
+			telemetry.AttrRunID:  runID,
+			telemetry.AttrTestID: s.ID,
+			telemetry.AttrStepID: step.ID,
+			telemetry.AttrDriver: step.DriverTarget,
+		})
+		defer func() {
+			aiInvoked := false
+			stepCost := 0.0
+			for _, aRes := range stepRes.Assertions {
+				if aRes.Mode == "soft" && (aRes.CostUSD > 0 || aRes.Verdict == verifier.VerdictAIJudged || aRes.JudgeRole != "") {
+					aiInvoked = true
+					stepCost += aRes.CostUSD
+				}
+			}
+			stepSpan.SetAttributes(map[string]any{
+				telemetry.AttrAIInvoked:  aiInvoked,
+				telemetry.AttrCostUSD:    stepCost,
+				telemetry.AttrRetryCount: stepRes.RetriesUsed,
+				telemetry.AttrFinalState: string(finalStepState),
+			})
+			if stepRes.ErrorCode != "" {
+				stepSpan.SetAttribute(telemetry.AttrErrorCode, stepRes.ErrorCode)
+			}
+			if stepRes.Passed && retErr == nil {
+				stepSpan.SetStatus(telemetry.StatusOK, "")
+			} else {
+				msg := stepRes.Error
+				if msg == "" && retErr != nil {
+					msg = retErr.Error()
+				}
+				stepSpan.SetStatus(telemetry.StatusError, msg)
+			}
+			stepSpan.End()
+		}()
 	}
 
 	stepTimeout := r.opts.DefaultTimeout

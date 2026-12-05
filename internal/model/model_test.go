@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/assay-qa/assay/internal/telemetry"
 )
 
 func TestBoundariesAndStripThinking(t *testing.T) {
@@ -602,4 +604,177 @@ func TestHTTPProvidersMultimodalEncoding(t *testing.T) {
 			t.Fatalf("expected Anthropic base64 image block, got %+v", blocks)
 		}
 	})
+}
+
+func TestConfigSchemaValidationASYSchema001(t *testing.T) {
+	t.Run("valid_config_passes_LoadConfig_and_BuildRouterFromConfig", func(t *testing.T) {
+		tmp := filepath.Join(t.TempDir(), "assay.config.json")
+		raw := `{
+			"schemaVersion": "assay.config.v1",
+			"providers": {
+				"local": {
+					"type": "ollama",
+					"model": "qwen3.5:9b",
+					"baseUrl": "http://127.0.0.1:11434",
+					"mode": "native",
+					"pricing": {"inputPer1m": 0, "outputPer1m": 0}
+				},
+				"cloud": {
+					"type": "openai-compat",
+					"model": "gpt-4o-mini",
+					"baseUrl": "https://api.openai.com/v1"
+				}
+			},
+			"roles": {
+				"ROLE-05": {"primary": "local", "fallbacks": ["cloud"]}
+			},
+			"budget": {"maxUsdPerRun": 2.5, "maxTriagePerRun": 15, "maxTokensPerCall": 2048}
+		}`
+		if err := os.WriteFile(tmp, []byte(raw), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg, err := LoadConfig(tmp)
+		if err != nil {
+			t.Fatalf("expected valid LoadConfig, got %v", err)
+		}
+		router, err := BuildRouterFromConfig(cfg)
+		if err != nil || router == nil {
+			t.Fatalf("expected valid BuildRouterFromConfig, got router=%v err=%v", router, err)
+		}
+	})
+
+	t.Run("rejects_unknown_fields_invalid_types_and_broken_refs_with_field_paths", func(t *testing.T) {
+		bad := `{
+			"schemaVersion": "assay.config.v99",
+			"extraRoot": true,
+			"providers": {
+				"local": {
+					"type": "bogus-provider",
+					"model": "",
+					"baseUrl": "not-a-url",
+					"mode": "weird",
+					"timeoutMs": -10,
+					"bogusProp": 1,
+					"pricing": {"inputPer1m": -1}
+				}
+			},
+			"roles": {
+				"ROLE-99": {"primary": "missing", "fallbacks": ["local", "local"]}
+			},
+			"budget": {"maxUsdPerRun": -0.5}
+		}`
+		_, errs := ValidateConfigBytes([]byte(bad))
+		if len(errs) == 0 {
+			t.Fatalf("expected schema validation errors")
+		}
+		joined := (&ConfigSchemaError{Code: "ASY-SCHEMA-001", Errors: errs}).Error()
+		for _, wantPath := range []string{
+			"ASY-SCHEMA-001",
+			"/extraRoot",
+			"/schemaVersion",
+			"/providers/local/type",
+			"/providers/local/model",
+			"/providers/local/baseUrl",
+			"/providers/local/mode",
+			"/providers/local/timeoutMs",
+			"/providers/local/bogusProp",
+			"/providers/local/pricing/inputPer1m",
+			"/roles/ROLE-99",
+			"/roles/ROLE-99/primary",
+			"/roles/ROLE-99/fallbacks/1",
+			"/budget/maxUsdPerRun",
+		} {
+			if !strings.Contains(joined, wantPath) {
+				t.Fatalf("expected diagnostic path %q in %q", wantPath, joined)
+			}
+		}
+
+		tmp := filepath.Join(t.TempDir(), "assay.config.json")
+		_ = os.WriteFile(tmp, []byte(bad), 0o600)
+		_, loadErr := LoadConfig(tmp)
+		var schemaErr *ConfigSchemaError
+		if !errors.As(loadErr, &schemaErr) || schemaErr.Code != "ASY-SCHEMA-001" {
+			t.Fatalf("expected *ConfigSchemaError ASY-SCHEMA-001, got %v", loadErr)
+		}
+	})
+}
+
+type spyModelProvider struct {
+	name string
+	resp ProviderResponse
+}
+
+func (p *spyModelProvider) Name() string { return p.name }
+
+func (p *spyModelProvider) CompleteJSON(context.Context, RoleRequest) (ProviderResponse, error) {
+	return p.resp, nil
+}
+
+func TestRoleRouterEmitsCorrelatedTelemetrySpans(t *testing.T) {
+	mem := &telemetry.MemoryExporter{}
+	tr, err := telemetry.NewTracer(telemetry.Options{
+		ServiceName: "assay-test",
+		Exporters:   []telemetry.Exporter{mem},
+	})
+	if err != nil {
+		t.Fatalf("NewTracer: %v", err)
+	}
+
+	router := NewRoleRouter(RouterOptions{
+		Tracer: tr,
+		Providers: map[RoleID][]ModelProvider{
+			RoleFailureTriager: {&spyModelProvider{
+				name: "spy-ollama",
+				resp: ProviderResponse{
+					Provider:  "spy-ollama",
+					Model:     "qwen3.5:9b",
+					TokensIn:  250,
+					TokensOut: 50,
+					LatencyMS: 33,
+					Content:   `{"category":"PRODUCT_BUG","confidence":0.95,"summary":"HTTP 500","citedEvidenceIds":["har_req#1"],"isExpectationBroken":true,"recommendedNextAction":"fix"}`,
+				},
+			}},
+		},
+		PricingByProvider: map[string]Pricing{
+			"spy-ollama": {InputPer1M: 1.0, OutputPer1M: 2.0},
+		},
+	})
+
+	parentCtx, parentSpan := tr.StartSpan(context.Background(), "assay.step", map[string]any{
+		telemetry.AttrStepID: "step_1",
+	})
+	_, invErr := router.InvokeRole(parentCtx, InvokeRequest{
+		RoleID:           RoleFailureTriager,
+		System:           "system",
+		UntrustedPayload: map[string]any{"err": 500},
+		ValidEvidenceIDs: map[string]bool{"har_req#1": true},
+	})
+	if invErr != nil {
+		t.Fatalf("InvokeRole failed: %v", invErr)
+	}
+	parentSpan.End()
+	if err := tr.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	spans := mem.Spans()
+	if len(spans) != 2 {
+		t.Fatalf("expected 2 spans (model + step), got %d", len(spans))
+	}
+	byName := map[string]telemetry.SpanRecord{}
+	for _, sp := range spans {
+		byName[sp.Name] = sp
+	}
+	modelSpan := byName["assay.model.invoke"]
+	stepSpan := byName["assay.step"]
+	if modelSpan.TraceID != stepSpan.TraceID || modelSpan.ParentSpanID != stepSpan.SpanID {
+		t.Fatalf("expected correlated model child span: model=%+v step=%+v", modelSpan, stepSpan)
+	}
+	if modelSpan.Attributes[telemetry.AttrRoleID] != string(RoleFailureTriager) ||
+		modelSpan.Attributes[telemetry.AttrModelID] != "qwen3.5:9b" ||
+		modelSpan.Attributes[telemetry.AttrTokensIn] != 250 ||
+		modelSpan.Attributes[telemetry.AttrTokensOut] != 50 ||
+		modelSpan.Attributes[telemetry.AttrAIInvoked] != true {
+		t.Fatalf("missing canonical model attributes: %+v", modelSpan.Attributes)
+	}
 }

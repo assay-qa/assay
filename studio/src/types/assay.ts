@@ -318,6 +318,12 @@ export interface StepCompilationMeta {
   warning?: string;
 }
 
+export interface ImageAttachment {
+  label?: string;
+  mediaType: string;
+  data: string;
+}
+
 export interface GenerateRequest {
   acText?: string;
   storyId?: string;
@@ -331,6 +337,7 @@ export interface GenerateRequest {
   outlines?: TestOutline[];
   draftOnly?: boolean;
   savePath?: string;
+  images?: ImageAttachment[];
 }
 
 export interface GenerateResponse {

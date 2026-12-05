@@ -157,14 +157,89 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 func buildMessages(req RoleRequest) []ChatMessage {
 	if len(req.Messages) > 0 {
-		return req.Messages
+		out := make([]ChatMessage, len(req.Messages))
+		copy(out, req.Messages)
+		if len(req.Images) > 0 && !messagesHaveImages(out) {
+			for i := range out {
+				if out[i].Role == "user" {
+					out[i].Images = req.Images
+					break
+				}
+			}
+		}
+		return out
 	}
 	msgs := make([]ChatMessage, 0, 2)
 	if strings.TrimSpace(req.System) != "" {
 		msgs = append(msgs, ChatMessage{Role: "system", Content: req.System})
 	}
-	msgs = append(msgs, ChatMessage{Role: "user", Content: req.UserPrompt})
+	msgs = append(msgs, ChatMessage{Role: "user", Content: req.UserPrompt, Images: req.Images})
 	return msgs
+}
+
+func messagesHaveImages(msgs []ChatMessage) bool {
+	for _, m := range msgs {
+		if len(m.Images) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func encodeOllamaMessages(msgs []ChatMessage) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		item := map[string]any{
+			"role":    m.Role,
+			"content": m.Content,
+		}
+		if len(m.Images) > 0 {
+			imgs := make([]string, 0, len(m.Images))
+			for _, img := range m.Images {
+				imgs = append(imgs, img.Data)
+			}
+			item["images"] = imgs
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func encodeOpenAIMessages(msgs []ChatMessage) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		if len(m.Images) == 0 {
+			out = append(out, map[string]any{
+				"role":    m.Role,
+				"content": m.Content,
+			})
+			continue
+		}
+		parts := make([]map[string]any, 0, 1+len(m.Images)*2)
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": m.Content,
+		})
+		for _, img := range m.Images {
+			if strings.TrimSpace(img.Label) != "" {
+				parts = append(parts, map[string]any{
+					"type": "text",
+					"text": fmt.Sprintf("[Image: %s]", img.Label),
+				})
+			}
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url": fmt.Sprintf("data:%s;base64,%s", img.MediaType, img.Data),
+				},
+			})
+		}
+		out = append(out, map[string]any{
+			"role":    m.Role,
+			"content": parts,
+		})
+	}
+	return out
 }
 
 // OllamaProvider targets local Ollama in either native `/api/chat` or OpenAI-compat `/v1/chat/completions` mode.
@@ -203,7 +278,7 @@ func (p *OllamaProvider) CompleteJSON(ctx context.Context, req RoleRequest) (Pro
 		url := baseNoV1 + "/api/chat"
 		body := map[string]any{
 			"model":    p.Model,
-			"messages": msgs,
+			"messages": encodeOllamaMessages(msgs),
 			"stream":   false,
 			"think":    p.Think,
 			"options": map[string]any{
@@ -238,7 +313,7 @@ func (p *OllamaProvider) CompleteJSON(ctx context.Context, req RoleRequest) (Pro
 	headers["Authorization"] = "Bearer ollama"
 	body := map[string]any{
 		"model":       p.Model,
-		"messages":    msgs,
+		"messages":    encodeOpenAIMessages(msgs),
 		"temperature": req.Temperature,
 		"max_tokens":  maxTok,
 		"think":       p.Think,
@@ -353,7 +428,7 @@ func (p *OpenAICompatProvider) CompleteJSON(ctx context.Context, req RoleRequest
 
 	body := map[string]any{
 		"model":           p.Model,
-		"messages":        buildMessages(req),
+		"messages":        encodeOpenAIMessages(buildMessages(req)),
 		"temperature":     req.Temperature,
 		"max_tokens":      maxTok,
 		"response_format": respFmt,
@@ -480,9 +555,22 @@ func (p *VertexAPIKeyProvider) CompleteJSON(ctx context.Context, req RoleRequest
 		if m.Role == "assistant" {
 			mappedRole = "model"
 		}
+		parts := make([]map[string]any, 0, 1+len(m.Images)*2)
+		parts = append(parts, map[string]any{"text": m.Content})
+		for _, img := range m.Images {
+			if strings.TrimSpace(img.Label) != "" {
+				parts = append(parts, map[string]any{"text": fmt.Sprintf("[Image: %s]", img.Label)})
+			}
+			parts = append(parts, map[string]any{
+				"inlineData": map[string]any{
+					"mimeType": img.MediaType,
+					"data":     img.Data,
+				},
+			})
+		}
 		contents = append(contents, map[string]any{
 			"role":  mappedRole,
-			"parts": []map[string]any{{"text": m.Content}},
+			"parts": parts,
 		})
 	}
 
@@ -605,9 +693,37 @@ func (p *AnthropicProvider) CompleteJSON(ctx context.Context, req RoleRequest) (
 			}
 			continue
 		}
+		if len(m.Images) == 0 {
+			apiMsgs = append(apiMsgs, map[string]any{
+				"role":    m.Role,
+				"content": m.Content,
+			})
+			continue
+		}
+		blocks := make([]map[string]any, 0, len(m.Images)*2+1)
+		for _, img := range m.Images {
+			if strings.TrimSpace(img.Label) != "" {
+				blocks = append(blocks, map[string]any{
+					"type": "text",
+					"text": fmt.Sprintf("[Image: %s]", img.Label),
+				})
+			}
+			blocks = append(blocks, map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": img.MediaType,
+					"data":       img.Data,
+				},
+			})
+		}
+		blocks = append(blocks, map[string]any{
+			"type": "text",
+			"text": m.Content,
+		})
 		apiMsgs = append(apiMsgs, map[string]any{
 			"role":    m.Role,
-			"content": m.Content,
+			"content": blocks,
 		})
 	}
 

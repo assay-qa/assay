@@ -38,14 +38,41 @@ func NewGenerator(router *model.RoleRouter, snapshots SnapshotSource) *Generator
 
 // Generate parses ACs, drafts ROLE-01 outlines linked to acRefs[], and compiles durable ADR-004 specs via ROLE-02.
 func (g *Generator) Generate(ctx context.Context, req Request) (Result, error) {
-	if strings.TrimSpace(req.ACText) == "" && strings.TrimSpace(req.PRDiff) == "" && len(req.Outlines) == 0 {
+	validatedImages, imgErr := model.ValidateImageAttachments(model.RolePlanner, req.Images)
+	if imgErr != nil {
+		return Result{}, &Error{
+			Code:    ErrCodeInvalidImage,
+			Message: imgErr.Error(),
+		}
+	}
+
+	if strings.TrimSpace(req.ACText) == "" && strings.TrimSpace(req.PRDiff) == "" && len(req.Outlines) == 0 && len(validatedImages) == 0 {
 		return Result{}, &Error{
 			Code:    ErrCodeEmptyInput,
-			Message: "at least one of acText, prDiff, or outlines is required",
+			Message: "at least one of acText, prDiff, images, or outlines is required",
 		}
 	}
 
 	acs := ParseACs(req.ACText, req.StoryID, req.PRDiff)
+	if len(acs) == 0 && len(validatedImages) > 0 {
+		labels := make([]string, 0, len(validatedImages))
+		for i, img := range validatedImages {
+			lbl := strings.TrimSpace(img.Label)
+			if lbl == "" {
+				lbl = fmt.Sprintf("design-%d", i+1)
+			}
+			labels = append(labels, lbl)
+		}
+		acID := "AC-1"
+		if strings.TrimSpace(req.StoryID) != "" {
+			acID = strings.TrimSpace(req.StoryID) + "-AC-1"
+		}
+		acs = []ACItem{{
+			ID:   acID,
+			Text: fmt.Sprintf("Verify UI flow matching attached design frame(s): %s", strings.Join(labels, ", ")),
+		}}
+	}
+	req.Images = validatedImages
 	res := Result{
 		ACs: make([]ACItem, len(acs)),
 	}
@@ -131,6 +158,14 @@ func (g *Generator) draftOutlines(
 	res *Result,
 ) ([]TestOutline, error) {
 	if g.router != nil {
+		imageLabels := make([]string, 0, len(req.Images))
+		for i, img := range req.Images {
+			lbl := strings.TrimSpace(img.Label)
+			if lbl == "" {
+				lbl = fmt.Sprintf("design-%d", i+1)
+			}
+			imageLabels = append(imageLabels, lbl)
+		}
 		payload := map[string]any{
 			"storyId":       strings.TrimSpace(req.StoryID),
 			"targetUrl":     strings.TrimSpace(req.URL),
@@ -140,11 +175,19 @@ func (g *Generator) draftOutlines(
 			"acs":           acs,
 			"snapshotNodes": truncateSnapshotNodes(nodes, 60),
 		}
+		var userInstr string
+		if len(imageLabels) > 0 {
+			payload["imageCount"] = len(req.Images)
+			payload["imageLabels"] = imageLabels
+			userInstr = fmt.Sprintf("Draft structured test outlines incorporating the %d attached Figma/design frame(s) (%s) and untrusted evidence. Respond ONLY with valid JSON matching the ROLE-01 schema.", len(imageLabels), strings.Join(imageLabels, ", "))
+		}
 		inv, err := g.router.InvokeRole(ctx, model.InvokeRequest{
 			RoleID:           model.RolePlanner,
 			System:           Role01SystemPrompt,
 			Origin:           req.URL,
 			UntrustedPayload: payload,
+			Images:           req.Images,
+			UserInstruction:  userInstr,
 		})
 		if err != nil {
 			if isUnconfiguredRoleError(err) {

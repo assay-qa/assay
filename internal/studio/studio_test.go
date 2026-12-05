@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -939,5 +943,99 @@ func TestStudioRunsForwardSpecDriverToRunnerFactory(t *testing.T) {
 	}
 	if seenDriver != "desktop" {
 		t.Fatalf("expected RunnerFactory to receive Driver=%q, got %q", "desktop", seenDriver)
+	}
+}
+
+type spyStudioModelProvider struct {
+	name     string
+	requests []model.RoleRequest
+	content  string
+}
+
+func (p *spyStudioModelProvider) Name() string { return p.name }
+
+func (p *spyStudioModelProvider) CompleteJSON(_ context.Context, req model.RoleRequest) (model.ProviderResponse, error) {
+	p.requests = append(p.requests, req)
+	return model.ProviderResponse{
+		Provider: p.name,
+		Model:    "vision-studio",
+		Content:  p.content,
+	}, nil
+}
+
+func TestStudioGenerateMultimodalImagesAndValidation(t *testing.T) {
+	workDir := t.TempDir()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 50, G: 100, B: 150, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	pngB64 := base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+
+	mockupsDir := filepath.Join(workDir, "mockups")
+	if err := os.MkdirAll(mockupsDir, 0o755); err != nil {
+		t.Fatalf("mkdir mockups: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mockupsDir, "figma.png"), pngBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write figma mockup: %v", err)
+	}
+
+	planner := &spyStudioModelProvider{
+		name:    "studio-vision",
+		content: `{"outlines":[{"title":"Figma Check","acRefs":["AC-1"],"steps":[{"intent":"Click Save","action":"click","targetHint":"Save"}]}]}`,
+	}
+	router := model.NewRoleRouter(model.RouterOptions{
+		Providers: map[model.RoleID][]model.ModelProvider{model.RolePlanner: {planner}},
+	})
+	srv := startTestStudioServer(t, Config{
+		WorkDir:        workDir,
+		GenerateRouter: router,
+	})
+	client := newAuthenticatedClient(t, srv)
+
+	// 1. Inline base64 PNG + workspace imagePaths both forward cleanly to ROLE-01.
+	payload := fmt.Sprintf(`{"acText":"AC-1: Check Figma","draftOnly":true,"images":[{"label":"inline.png","mediaType":"image/png","data":%q}],"imagePaths":["mockups/figma.png"]}`, pngB64)
+	req, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(payload))
+	req.Header.Set("Origin", srv.URL())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/v1/generate multimodal failed: %v", err)
+	}
+	respBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%s)", resp.StatusCode, string(respBytes))
+	}
+	if len(planner.requests) != 1 || len(planner.requests[0].Images) != 2 {
+		t.Fatalf("expected ROLE-01 to receive 2 images, got %+v", planner.requests)
+	}
+
+	// 2. Reject invalid image payload with HTTP 400 + ASY-IMG-INVALID.
+	badReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(`{"acText":"AC-1: x","images":[{"label":"bad.png","mediaType":"image/png","data":"aGVsbG8="}]}`))
+	badReq.Header.Set("Origin", srv.URL())
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := client.Do(badReq)
+	if err != nil {
+		t.Fatalf("bad image POST failed: %v", err)
+	}
+	badBytes, _ := io.ReadAll(badResp.Body)
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(badBytes), "ASY-IMG-INVALID") {
+		t.Fatalf("expected 400 ASY-IMG-INVALID, got status=%d body=%s", badResp.StatusCode, string(badBytes))
+	}
+
+	// 3. Reject escaping imagePaths traversal with 403 ASY-STUDIO-PATH.
+	travReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/generate", strings.NewReader(`{"acText":"AC-1: x","imagePaths":["../outside.png"]}`))
+	travReq.Header.Set("Origin", srv.URL())
+	travReq.Header.Set("Content-Type", "application/json")
+	travResp, err := client.Do(travReq)
+	if err != nil {
+		t.Fatalf("traversal imagePaths POST failed: %v", err)
+	}
+	_ = travResp.Body.Close()
+	if travResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for escaping imagePaths, got %d", travResp.StatusCode)
 	}
 }

@@ -311,6 +311,7 @@ func (v *HardVerifier) invokeRole03(
 	expectedStr string,
 	evBundle map[string]any,
 ) (model.InvokeResult, error) {
+	images, labels := extractVisualAttachments(evBundle)
 	payload := map[string]any{
 		"assertionId":   a.ID,
 		"assertionKind": a.Kind,
@@ -318,12 +319,93 @@ func (v *HardVerifier) invokeRole03(
 		"acClauseId":    a.ACClauseID,
 		"visualContext": evBundle,
 	}
+	if len(labels) > 0 {
+		payload["attachedImages"] = labels
+	}
 	return v.opts.Router.InvokeRole(ctx, model.InvokeRequest{
 		RoleID:           model.RoleVisualVerifier,
 		System:           Role03SystemPrompt,
 		Origin:           v.opts.Origin,
 		UntrustedPayload: payload,
+		Images:           images,
 	})
+}
+
+type visualImageCandidate struct {
+	label string
+	path  string
+}
+
+func extractVisualAttachments(evBundle map[string]any) ([]model.ImageAttachment, []string) {
+	if len(evBundle) == 0 {
+		return nil, nil
+	}
+
+	var candidates []visualImageCandidate
+	addCandidate := func(label string, keys ...string) {
+		for _, k := range keys {
+			if raw, ok := evBundle[k].(string); ok && strings.TrimSpace(raw) != "" {
+				candidates = append(candidates, visualImageCandidate{label: label, path: strings.TrimSpace(raw)})
+				return
+			}
+		}
+	}
+
+	addCandidate("before.png", "beforePath", "beforeScreenshotPath")
+	addCandidate("after.png", "afterPath", "afterScreenshotPath")
+	addCandidate("diff.png", "diffPath", "diffScreenshotPath")
+
+	if len(candidates) == 0 || !hasVisualLabel(candidates, "diff.png") {
+		switch diffVal := evBundle["pixel_diff"].(type) {
+		case driver.PixelDiffResult:
+			if strings.TrimSpace(diffVal.DiffPath) != "" {
+				candidates = append(candidates, visualImageCandidate{label: "diff.png", path: strings.TrimSpace(diffVal.DiffPath)})
+			}
+		case map[string]any:
+			if raw, ok := diffVal["diffPath"].(string); ok && strings.TrimSpace(raw) != "" {
+				candidates = append(candidates, visualImageCandidate{label: "diff.png", path: strings.TrimSpace(raw)})
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	redactionVerified, _ := evBundle["redactionVerified"].(bool)
+	if !redactionVerified {
+		evBundle["unverified_screenshots_omitted"] = true
+		return nil, nil
+	}
+
+	var images []model.ImageAttachment
+	var labels []string
+	seenPath := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		if seenPath[cand.path] {
+			continue
+		}
+		seenPath[cand.path] = true
+		img, err := model.LoadImageAttachment(cand.path, cand.label, true)
+		if err != nil {
+			continue
+		}
+		images = append(images, img)
+		labels = append(labels, cand.label)
+	}
+	if len(images) == 0 {
+		return nil, nil
+	}
+	return images, labels
+}
+
+func hasVisualLabel(items []visualImageCandidate, target string) bool {
+	for _, it := range items {
+		if it.label == target {
+			return true
+		}
+	}
+	return false
 }
 
 func classifySingleJudgeOutcome(rawVerdict string, conf, threshold float64, reasoning, role string) (Verdict, string) {

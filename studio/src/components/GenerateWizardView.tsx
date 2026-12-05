@@ -4,10 +4,32 @@ import { validateSpec } from '../lib/validateSpec';
 import type {
   ACItem,
   GenerateResponse,
+  ImageAttachment,
   Locator,
   TestOutline,
   TestSpec,
 } from '../types/assay';
+
+const MAX_DESIGN_IMAGES = 4;
+const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const comma = res.indexOf(',');
+      if (comma < 0) {
+        reject(new Error(`Failed to encode ${file.name}`));
+        return;
+      }
+      resolve(res.slice(comma + 1));
+    };
+    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
 
 type SourceMode = 'ac_text' | 'pr_diff' | 'story_json';
 type PreviewMode = 'plain' | 'json';
@@ -61,9 +83,42 @@ export function GenerateWizardView({
   } | null>(null);
 
   const [compiledResult, setCompiledResult] = useState<GenerateResponse | null>(null);
+  const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
   const [previewMode, setPreviewMode] = useState<PreviewMode>('plain');
   const [busyMode, setBusyMode] = useState<'draft' | 'compile' | 'save' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleImageSelect = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setErrorMsg(null);
+    const next: ImageAttachment[] = [...attachedImages];
+    for (const file of Array.from(files)) {
+      if (next.length >= MAX_DESIGN_IMAGES) {
+        setErrorMsg(`Maximum ${MAX_DESIGN_IMAGES} design images allowed per request.`);
+        break;
+      }
+      const mime = file.type === 'image/jpg' ? 'image/jpeg' : file.type.toLowerCase();
+      if (!ALLOWED_IMAGE_MIME.has(mime)) {
+        setErrorMsg(`Unsupported image type "${file.type || 'unknown'}" for ${file.name}. Use PNG, JPEG, or WebP.`);
+        continue;
+      }
+      if (file.size <= 0 || file.size > MAX_IMAGE_BYTES) {
+        setErrorMsg(`Image ${file.name} exceeds 4 MiB size limit.`);
+        continue;
+      }
+      try {
+        const data = await readFileAsBase64(file);
+        next.push({ label: file.name, mediaType: mime, data });
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : `Failed to load ${file.name}`);
+      }
+    }
+    setAttachedImages(next);
+  };
+
+  const removeAttachedImage = (idx: number) => {
+    setAttachedImages((prev) => prev.filter((_, i) => i !== idx));
+  };
 
   const validationErrors = useMemo(() => {
     if (!compiledResult?.spec) return [];
@@ -73,6 +128,7 @@ export function GenerateWizardView({
   const buildPayload = (draftOnly: boolean) => {
     const trimmedStory = storyId.trim();
     const trimmedUrl = targetUrl.trim();
+    const imagesPayload = attachedImages.length > 0 ? attachedImages : undefined;
     if (sourceMode === 'pr_diff') {
       return {
         prDiff: inputText,
@@ -80,6 +136,7 @@ export function GenerateWizardView({
         sourceKind: sourceMode,
         url: trimmedUrl || undefined,
         draftOnly,
+        images: imagesPayload,
       };
     }
     return {
@@ -88,6 +145,7 @@ export function GenerateWizardView({
       sourceKind: sourceMode,
       url: trimmedUrl || undefined,
       draftOnly,
+      images: imagesPayload,
     };
   };
 
@@ -282,6 +340,39 @@ export function GenerateWizardView({
               onChange={(e) => setInputText(e.target.value)}
             />
           </label>
+
+          <label className="field">
+            <span>Figma Frames / Design Screenshots (optional, PNG/JPEG/WebP, max 4)</span>
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              aria-label="Attach Figma or design images"
+              onChange={(e) => {
+                void handleImageSelect(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
+          </label>
+
+          {attachedImages.length > 0 && (
+            <div className="step-list" aria-label="Attached design images">
+              {attachedImages.map((img, idx) => (
+                <div key={`${img.label ?? 'img'}-${idx}`} className="step-row">
+                  <span className="mono">{img.label || `image-${idx + 1}`}</span>
+                  <span className="step-meta">{img.mediaType}</span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    aria-label={`Remove ${img.label || `image-${idx + 1}`}`}
+                    onClick={() => removeAttachedImage(idx)}
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="generate-actions">
             <button

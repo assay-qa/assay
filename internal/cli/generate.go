@@ -10,7 +10,22 @@ import (
 	"strings"
 
 	"github.com/assay-qa/assay/internal/generate"
+	"github.com/assay-qa/assay/internal/model"
 )
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
+}
 
 type generateCLIResult struct {
 	generate.Result
@@ -31,13 +46,15 @@ func runGenerate(args []string, stdout, stderr io.Writer, deps Dependencies) int
 	specID := fs.String("spec-id", "", "Optional override for generated TestSpec id")
 	title := fs.String("title", "", "Optional override for generated TestSpec title")
 	draftOnly := fs.Bool("draft-only", false, "Only run ROLE-01 to draft outlines without compiling steps")
+	var imagePaths stringSliceFlag
+	fs.Var(&imagePaths, "image", "Optional PNG/JPEG/WebP Figma frame or design mockup path (repeatable)")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "Usage: assay generate --ac <path|text> [--diff <path>] [--story <id>] [--url <target>] [--out <file>] [--driver web|desktop|hybrid-electron] [--config <path>] [--snapshot <path>] [--spec-id <id>] [--title <text>] [--draft-only] [--json]")
+		fmt.Fprintln(stderr, "Usage: assay generate [--ac <path|text>] [--diff <path>] [--story <id>] [--url <target>] [--image <path>] [--out <file>] [--driver web|desktop|hybrid-electron] [--config <path>] [--snapshot <path>] [--spec-id <id>] [--title <text>] [--draft-only] [--json]")
 		return ExitConfigOrInfra
 	}
 
@@ -65,6 +82,16 @@ func runGenerate(args []string, stdout, stderr io.Writer, deps Dependencies) int
 			return ExitConfigOrInfra
 		}
 		rawSnap = string(rawBytes)
+	}
+
+	var images []model.ImageAttachment
+	for _, imgPath := range imagePaths {
+		att, imgErr := model.LoadImageAttachment(imgPath, filepath.Base(imgPath), false)
+		if imgErr != nil {
+			fmt.Fprintf(stderr, "generate: %v\n", imgErr)
+			return ExitConfigOrInfra
+		}
+		images = append(images, att)
 	}
 
 	router := deps.GenerateRouter
@@ -95,6 +122,7 @@ func runGenerate(args []string, stdout, stderr io.Writer, deps Dependencies) int
 		Title:       strings.TrimSpace(*title),
 		DraftOnly:   *draftOnly,
 		RawSnapshot: rawSnap,
+		Images:      images,
 	})
 	if genErr != nil {
 		fmt.Fprintf(stderr, "generate: %v\n", genErr)

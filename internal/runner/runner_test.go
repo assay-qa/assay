@@ -1,7 +1,13 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -565,4 +571,103 @@ func TestRunnerStopAtStepByIDAndNumberAndInvalid(t *testing.T) {
 			t.Fatalf("expected 0 steps executed on invalid StopAtStep, got %d", drv.execCalled.Load())
 		}
 	})
+}
+
+type visualSoftDriver struct {
+	*mockDriver
+}
+
+func (v *visualSoftDriver) StartRecording(context.Context, string, bool) error { return nil }
+func (v *visualSoftDriver) StopRecording(context.Context) error                { return nil }
+func (v *visualSoftDriver) StartHAR(context.Context) error                     { return nil }
+func (v *visualSoftDriver) StopHAR(_ context.Context, path string) error {
+	return os.WriteFile(path, []byte(`{"log":{"entries":[]}}`), 0o600)
+}
+func (v *visualSoftDriver) CompactSnapshot(context.Context) (string, error)    { return "compact-snap", nil }
+func (v *visualSoftDriver) DiffSnapshot(context.Context, string) (string, error) {
+	return "", nil
+}
+func (v *visualSoftDriver) ElementBox(context.Context, spec.Target) (driver.Box, bool, error) {
+	return driver.Box{}, false, nil
+}
+func (v *visualSoftDriver) ViewportScale(context.Context) (float64, error) { return 1.0, nil }
+func (v *visualSoftDriver) Screenshot(_ context.Context, path string, _ bool) error {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 100, G: 180, B: 220, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return err
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o600)
+}
+
+func TestRunnerVisualSoftCapturesMaskedBeforeAndAfter(t *testing.T) {
+	drv := &visualSoftDriver{
+		mockDriver: &mockDriver{
+			execFn: func(_ context.Context, _ spec.Step, _ int) (driver.ActionResult, error) {
+				return driver.ActionResult{OK: true, Disposition: driver.Disposition{Delivery: "delivered", Retry: driver.RetrySafe}}, nil
+			},
+		},
+	}
+
+	var seenEvidence string
+	conf := 0.94
+	ver := &capturingSoftVerifier{
+		inner: &mockVerifier{
+			softFn: func(a spec.Assertion) verifier.AssertionResult {
+				return verifier.AssertionResult{
+					AssertionID: a.ID,
+					Kind:        a.Kind,
+					Mode:        "soft",
+					Verdict:     verifier.VerdictAIJudged,
+					Confidence:  &conf,
+					JudgeRole:   "ROLE-03",
+					CostUSD:     0.001,
+				}
+			},
+		},
+		onSoftEv: func(ev string) { seenEvidence = ev },
+	}
+
+	r := NewDeterministicRunner(drv, ver, Options{
+		RetryBackoff: time.Millisecond,
+		EvidenceDir:  t.TempDir(),
+	})
+	sp := baseSpec([]spec.Step{{
+		ID:           "s_vis",
+		Order:        1,
+		Intent:       "Verify checkout card layout",
+		DriverTarget: "web",
+		Action:       "click",
+		Assertions: []spec.Assertion{
+			{ID: "a_vis", Mode: "soft", Kind: "visual_judge", Expected: "Promo badge aligned"},
+		},
+	}})
+
+	res, err := r.Execute(context.Background(), sp)
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Passed || !res.AIAssisted {
+		t.Fatalf("expected AI-assisted pass, got %+v", res)
+	}
+
+	var env map[string]any
+	if err := json.Unmarshal([]byte(seenEvidence), &env); err != nil {
+		t.Fatalf("expected JSON boundedEvidence with visual artifact paths, got %q (%v)", seenEvidence, err)
+	}
+	if verified, _ := env["redactionVerified"].(bool); !verified {
+		t.Fatalf("expected redactionVerified=true, got %+v", env)
+	}
+	beforePath, _ := env["beforePath"].(string)
+	afterPath, _ := env["afterPath"].(string)
+	if beforePath == "" || afterPath == "" {
+		t.Fatalf("expected both beforePath and afterPath, got %+v", env)
+	}
+	if _, err := os.Stat(beforePath); err != nil {
+		t.Fatalf("expected before.png at %s: %v", beforePath, err)
+	}
+	if _, err := os.Stat(afterPath); err != nil {
+		t.Fatalf("expected after.png at %s: %v", afterPath, err)
+	}
 }

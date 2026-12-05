@@ -1,9 +1,14 @@
 package generate
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"strings"
 	"testing"
 
@@ -325,5 +330,60 @@ func TestBrowserSnapshotSourceCapturesAndClosesSession(t *testing.T) {
 	last := commands[2]
 	if last[len(last)-1] != "close" {
 		t.Fatalf("expected session close command, got %+v", last)
+	}
+}
+
+func TestGenerateForwardsDesignImagesAndRejectsInvalid(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	pngB64 := base64.StdEncoding.EncodeToString(buf.Bytes())
+
+	planner := &spyProvider{
+		name: "figma-planner",
+		fn: func(_ model.RoleRequest) (model.ProviderResponse, error) {
+			return model.ProviderResponse{
+				Provider: "figma-planner",
+				Model:    "vision-m",
+				Content:  `{"outlines":[{"title":"Checkout Promo Figma Flow","acRefs":["PAY-7#AC-1"],"steps":[{"intent":"Click Apply button matching mockup","action":"click","targetHint":"Apply"}]}]}`,
+			}, nil
+		},
+	}
+	router := model.NewRoleRouter(model.RouterOptions{
+		Providers: map[model.RoleID][]model.ModelProvider{model.RolePlanner: {planner}},
+	})
+	gen := NewGenerator(router, nil)
+
+	res, err := gen.Generate(context.Background(), Request{
+		StoryID: "PAY-7",
+		URL:     "http://127.0.0.1:4173",
+		Images: []model.ImageAttachment{
+			{Label: "checkout-figma.png", MediaType: "image/png", Data: pngB64},
+		},
+		DraftOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("Generate with image failed: %v", err)
+	}
+	if len(res.Outlines) != 1 || len(res.ACs) != 1 {
+		t.Fatalf("expected 1 seeded AC and 1 outline, got %+v", res)
+	}
+	if len(planner.requests) != 1 || len(planner.requests[0].Images) != 1 || planner.requests[0].Images[0].Label != "checkout-figma.png" {
+		t.Fatalf("expected ROLE-01 to receive attached Figma image, got %+v", planner.requests)
+	}
+
+	// Reject malformed/non-image base64 cleanly with ASY-IMG-INVALID.
+	_, badErr := gen.Generate(context.Background(), Request{
+		ACText: "AC-1: Test",
+		Images: []model.ImageAttachment{
+			{Label: "bad.png", MediaType: "image/png", Data: "bm90LWEtcG5nCg=="},
+		},
+	})
+	var gErr *Error
+	if !errors.As(badErr, &gErr) || gErr.Code != ErrCodeInvalidImage {
+		t.Fatalf("expected %s, got %v", ErrCodeInvalidImage, badErr)
 	}
 }

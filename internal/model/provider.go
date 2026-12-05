@@ -33,19 +33,21 @@ const (
 
 // ChatMessage represents a single turn in a provider conversation (used for 1x schema-repair retries).
 type ChatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string            `json:"role"`
+	Content string            `json:"content"`
+	Images  []ImageAttachment `json:"images,omitempty"`
 }
 
 // RoleRequest carries a schema-constrained prompt payload wrapped with ADR-009 content boundaries.
 type RoleRequest struct {
-	RoleID      RoleID          `json:"roleId"`
-	System      string          `json:"system"`
-	UserPrompt  string          `json:"userPrompt"`
-	Messages    []ChatMessage   `json:"messages,omitempty"`
-	JSONSchema  json.RawMessage `json:"jsonSchema"`
-	MaxTokens   int             `json:"maxTokens"`
-	Temperature float64         `json:"temperature"`
+	RoleID      RoleID            `json:"roleId"`
+	System      string            `json:"system"`
+	UserPrompt  string            `json:"userPrompt"`
+	Messages    []ChatMessage     `json:"messages,omitempty"`
+	Images      []ImageAttachment `json:"images,omitempty"`
+	JSONSchema  json.RawMessage   `json:"jsonSchema"`
+	MaxTokens   int               `json:"maxTokens"`
+	Temperature float64           `json:"temperature"`
 }
 
 // ProviderResponse normalizes token usage, latency, and JSON content across local and cloud backends.

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/assay-qa/assay/internal/coverage"
+	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/evidence"
+	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/heal"
 	"github.com/assay-qa/assay/internal/model"
@@ -52,6 +54,8 @@ func (s *Server) routeAuthenticatedAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleSpecsPut(w, r)
 	case path == "/api/v1/generate" && r.Method == http.MethodPost:
 		s.handleGenerate(w, r)
+	case path == "/api/v1/explore" && r.Method == http.MethodPost:
+		s.handleExplore(w, r)
 	case path == "/api/v1/coverage" && r.Method == http.MethodGet:
 		s.handleCoverage(w, r)
 	default:
@@ -723,6 +727,73 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSONResponse(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleExplore(w http.ResponseWriter, r *http.Request) {
+	var body explore.Request
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", err.Error())
+		return
+	}
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", "invalid explore request JSON")
+		return
+	}
+
+	if strings.TrimSpace(body.OutDir) != "" {
+		resolvedOut, ok := s.resolveSafeWorkPath(body.OutDir)
+		if !ok {
+			writeJSONError(w, http.StatusForbidden, "ASY-STUDIO-PATH", "outDir escapes workspace directory")
+			return
+		}
+		body.OutDir = resolvedOut
+	}
+
+	if strings.TrimSpace(body.StartURL) == "" {
+		body.StartURL = s.cfg.BaseURL
+	}
+	body.CompileDrafts = true
+
+	var drv explore.ExploreDriver
+	if s.cfg.ExploreDriverFactory != nil {
+		created, drvErr := s.cfg.ExploreDriverFactory()
+		if drvErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "ASY-DRV-INFRA", drvErr.Error())
+			return
+		}
+		drv = created
+	} else {
+		drv = driver.NewBrowserDriver()
+	}
+
+	exp := explore.NewExplorer(drv, s.cfg.ExploreRouter)
+	res, expErr := exp.Explore(r.Context(), body)
+	if expErr != nil {
+		var pErr *driver.PolicyError
+		if errors.As(expErr, &pErr) {
+			code := pErr.Code
+			if code == "" {
+				code = driver.ErrCodeDriverPolicy
+			}
+			writeJSONError(w, http.StatusBadRequest, code, pErr.Message)
+			return
+		}
+		var eErr *explore.Error
+		if errors.As(expErr, &eErr) {
+			writeJSONError(w, http.StatusBadRequest, eErr.Code, eErr.Message)
+			return
+		}
+		var capErr *model.CostCapError
+		if errors.As(expErr, &capErr) {
+			writeJSONError(w, http.StatusTooManyRequests, model.ErrCodeCostCap, capErr.Message)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "ASY-EXPLORE-ERR", expErr.Error())
+		return
+	}
+
+	writeJSONResponse(w, http.StatusOK, res)
 }
 
 func (s *Server) handleCoverage(w http.ResponseWriter, r *http.Request) {

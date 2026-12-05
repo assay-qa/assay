@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { APIError, generateSpec, saveSpecFile } from '../lib/api';
+import { APIError, exploreSite, generateSpec, saveSpecFile } from '../lib/api';
 import { validateSpec } from '../lib/validateSpec';
 import type {
   ACItem,
+  ExploreResponse,
   GenerateResponse,
   ImageAttachment,
   Locator,
@@ -31,7 +32,7 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-type SourceMode = 'ac_text' | 'pr_diff' | 'story_json';
+type SourceMode = 'ac_text' | 'pr_diff' | 'story_json' | 'explore';
 type PreviewMode = 'plain' | 'json';
 
 interface GenerateWizardViewProps {
@@ -83,9 +84,22 @@ export function GenerateWizardView({
   } | null>(null);
 
   const [compiledResult, setCompiledResult] = useState<GenerateResponse | null>(null);
+  const [exploreDomains, setExploreDomains] = useState(() => {
+    try {
+      if (defaultBaseUrl) {
+        return new URL(defaultBaseUrl).hostname;
+      }
+    } catch {
+      // ignore invalid default URL
+    }
+    return '';
+  });
+  const [exploreMaxSteps, setExploreMaxSteps] = useState('15');
+  const [exploreMaxDepth, setExploreMaxDepth] = useState('3');
+  const [exploreResult, setExploreResult] = useState<ExploreResponse | null>(null);
   const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
   const [previewMode, setPreviewMode] = useState<PreviewMode>('plain');
-  const [busyMode, setBusyMode] = useState<'draft' | 'compile' | 'save' | null>(null);
+  const [busyMode, setBusyMode] = useState<'draft' | 'compile' | 'save' | 'explore' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const handleImageSelect = async (files: FileList | null) => {
@@ -244,6 +258,35 @@ export function GenerateWizardView({
     }
   };
 
+  const handleExplore = async () => {
+    setBusyMode('explore');
+    setErrorMsg(null);
+    try {
+      const allowedDomains = exploreDomains
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await exploreSite({
+        startUrl: targetUrl.trim(),
+        allowedDomains,
+        maxSteps: Number.parseInt(exploreMaxSteps, 10) || 15,
+        maxDepth: Number.parseInt(exploreMaxDepth, 10) || 3,
+        compileDrafts: true,
+      });
+      setExploreResult(res);
+    } catch (err) {
+      const msg =
+        err instanceof APIError
+          ? `${err.errorCode}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : 'Bounded exploration failed';
+      setErrorMsg(msg);
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
   const toggleACSelection = (id: string) => {
     setSelectedAcIds((prev) =>
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
@@ -280,6 +323,13 @@ export function GenerateWizardView({
               onClick={() => setSourceMode('story_json')}
             >
               Story JSON
+            </button>
+            <button
+              type="button"
+              aria-pressed={sourceMode === 'explore'}
+              onClick={() => setSourceMode('explore')}
+            >
+              Explore URL (PRD-021)
             </button>
           </div>
         </div>
@@ -324,76 +374,131 @@ export function GenerateWizardView({
             </label>
           </div>
 
-          <label className="field">
-            <span>
-              {sourceMode === 'pr_diff'
-                ? 'PR Diff Hunk'
-                : sourceMode === 'story_json'
-                  ? 'Jira / Linear Story JSON'
-                  : 'Acceptance Criteria / User Story'}
-            </span>
-            <textarea
-              aria-label="Acceptance criteria input"
-              className="generate-textarea mono"
-              rows={6}
-              value={inputText}
-              onChange={(e) => setInputText(e.target.value)}
-            />
-          </label>
+          {sourceMode === 'explore' ? (
+            <>
+              <div className="generate-meta-row">
+                <label className="field">
+                  <span>Allowed Domains (required, comma-separated)</span>
+                  <input
+                    type="text"
+                    className="input-compact mono"
+                    aria-label="Allowed Domains"
+                    value={exploreDomains}
+                    onChange={(e) => setExploreDomains(e.target.value)}
+                    placeholder="staging.example.com, 127.0.0.1"
+                  />
+                </label>
+                <label className="field">
+                  <span>Max Steps</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    className="input-compact"
+                    aria-label="Max Steps"
+                    value={exploreMaxSteps}
+                    onChange={(e) => setExploreMaxSteps(e.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span>Max Depth</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={6}
+                    className="input-compact"
+                    aria-label="Max Depth"
+                    value={exploreMaxDepth}
+                    onChange={(e) => setExploreMaxDepth(e.target.value)}
+                  />
+                </label>
+              </div>
 
-          <label className="field">
-            <span>Figma Frames / Design Screenshots (optional, PNG/JPEG/WebP, max 4)</span>
-            <input
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              multiple
-              aria-label="Attach Figma or design images"
-              onChange={(e) => {
-                void handleImageSelect(e.target.files);
-                e.currentTarget.value = '';
-              }}
-            />
-          </label>
+              <div className="generate-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busyMode !== null}
+                  onClick={() => void handleExplore()}
+                >
+                  {busyMode === 'explore' ? 'Exploring Read-Only...' : 'Run Bounded Explore'}
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <label className="field">
+                <span>
+                  {sourceMode === 'pr_diff'
+                    ? 'PR Diff Hunk'
+                    : sourceMode === 'story_json'
+                      ? 'Jira / Linear Story JSON'
+                      : 'Acceptance Criteria / User Story'}
+                </span>
+                <textarea
+                  aria-label="Acceptance criteria input"
+                  className="generate-textarea mono"
+                  rows={6}
+                  value={inputText}
+                  onChange={(e) => setInputText(e.target.value)}
+                />
+              </label>
 
-          {attachedImages.length > 0 && (
-            <div className="step-list" aria-label="Attached design images">
-              {attachedImages.map((img, idx) => (
-                <div key={`${img.label ?? 'img'}-${idx}`} className="step-row">
-                  <span className="mono">{img.label || `image-${idx + 1}`}</span>
-                  <span className="step-meta">{img.mediaType}</span>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    aria-label={`Remove ${img.label || `image-${idx + 1}`}`}
-                    onClick={() => removeAttachedImage(idx)}
-                  >
-                    Remove
-                  </button>
+              <label className="field">
+                <span>Figma Frames / Design Screenshots (optional, PNG/JPEG/WebP, max 4)</span>
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple
+                  aria-label="Attach Figma or design images"
+                  onChange={(e) => {
+                    void handleImageSelect(e.target.files);
+                    e.currentTarget.value = '';
+                  }}
+                />
+              </label>
+
+              {attachedImages.length > 0 && (
+                <div className="step-list" aria-label="Attached design images">
+                  {attachedImages.map((img, idx) => (
+                    <div key={`${img.label ?? 'img'}-${idx}`} className="step-row">
+                      <span className="mono">{img.label || `image-${idx + 1}`}</span>
+                      <span className="step-meta">{img.mediaType}</span>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        aria-label={`Remove ${img.label || `image-${idx + 1}`}`}
+                        onClick={() => removeAttachedImage(idx)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
+              )}
+
+              <div className="generate-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busyMode !== null}
+                  onClick={() => void handleDraft()}
+                >
+                  {busyMode === 'draft' ? 'Drafting Outlines...' : 'Draft Outlines (ROLE-01)'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busyMode !== null}
+                  onClick={() => void handleCompile(false)}
+                >
+                  {busyMode === 'compile' ? 'Compiling...' : 'Draft & Compile'}
+                </button>
+              </div>
+            </>
           )}
 
-          <div className="generate-actions">
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busyMode !== null}
-              onClick={() => void handleDraft()}
-            >
-              {busyMode === 'draft' ? 'Drafting Outlines...' : 'Draft Outlines (ROLE-01)'}
-            </button>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busyMode !== null}
-              onClick={() => void handleCompile(false)}
-            >
-              {busyMode === 'compile' ? 'Compiling...' : 'Draft & Compile'}
-            </button>
-          </div>
-
-          {outlines.length > 0 && (
+          {sourceMode !== 'explore' && outlines.length > 0 && (
             <div className="generate-outlines" aria-label="ROLE-01 Drafted Outlines">
               <div className="pane-subheader">
                 <strong>
@@ -474,7 +579,61 @@ export function GenerateWizardView({
         </div>
 
         <div className="pane-body">
-          {!compiledResult?.spec ? (
+          {sourceMode === 'explore' ? (
+            !exploreResult ? (
+              <p style={{ margin: 0, color: 'var(--text-muted)' }}>
+                Enter Target App URL and Allowed Domains, then run bounded read-only exploration to discover prioritized E2E candidate specs.
+              </p>
+            ) : (
+              <>
+                <div className="generate-summary-strip">
+                  <span className="status-label pass">{exploreResult.policyName}</span>
+                  <span className="step-meta">
+                    steps={exploreResult.stepsTaken}/{exploreResult.maxSteps} · depth≤{exploreResult.maxDepth} · source=
+                    {exploreResult.explorerSource} · stop={exploreResult.stopReason}
+                  </span>
+                  <span className="step-meta">cost=${exploreResult.costUsd.toFixed(4)}</span>
+                </div>
+
+                {exploreResult.blockedUrls && exploreResult.blockedUrls.length > 0 && (
+                  <div className="notice-bar">
+                    <span>Blocked off-domain URLs: {exploreResult.blockedUrls.join(', ')}</span>
+                  </div>
+                )}
+
+                <div className="step-list" aria-label="Exploratory Candidate Outlines">
+                  {exploreResult.candidates.map((cand) => (
+                    <div key={cand.id} className="step-row generate-outline-row">
+                      <span className="mono">
+                        #{cand.rank} {cand.priority.toUpperCase()} ({cand.score})
+                      </span>
+                      <div>
+                        <strong className="mono">{cand.route}</strong> — {cand.title}
+                        <div className="step-meta">
+                          {cand.rationale} · landmarks={cand.landmarks?.length ?? 0}
+                        </div>
+                      </div>
+                      {cand.spec && (
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          onClick={() =>
+                            onOpenCompiledSpec(
+                              cand.suggestedPath || `tests/${cand.id}.assay.json`,
+                              cand.spec!,
+                              `Loaded explored candidate ${cand.route} (rank #${cand.rank}) into Workspace`,
+                            )
+                          }
+                        >
+                          Open in Workspace
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            )
+          ) : !compiledResult?.spec ? (
             <p style={{ margin: 0, color: 'var(--text-muted)' }}>
               Draft outlines with ROLE-01 or run Draft &amp; Compile to inspect compiled durable ADR-004 locator chains.
             </p>

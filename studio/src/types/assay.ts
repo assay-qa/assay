@@ -411,6 +411,27 @@ export interface ExploreResponse {
   costUsd: number;
 }
 
+export interface BugFilingRequest {
+  runId: string;
+  provider?: 'jira' | 'linear' | '';
+  dryRun?: boolean;
+  labels?: string[];
+}
+
+export interface BugFilingResult {
+  provider: string;
+  dryRun: boolean;
+  created: boolean;
+  issueId?: string;
+  issueKey?: string;
+  issueUrl?: string;
+  draft: {
+    title: string;
+    markdownBody: string;
+    reproCommand: string;
+  };
+}
+
 export type CoverageStatus =
   | 'COVERED_PASSING'
   | 'COVERED_FAILING'

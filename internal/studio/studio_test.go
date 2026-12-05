@@ -25,9 +25,11 @@ import (
 	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
+	"github.com/assay-qa/assay/internal/triage"
 )
 
 type stubSnapshotProvider struct {
@@ -1137,5 +1139,109 @@ func TestStudioExploreEndpointAuthPolicyAndCandidates(t *testing.T) {
 	}
 	if expRes.PolicyName != "production-read-only" || len(expRes.Candidates) != 2 || expRes.Candidates[0].Spec == nil {
 		t.Fatalf("unexpected explore result: %+v", expRes)
+	}
+}
+
+type studioRTFunc func(*http.Request) (*http.Response, error)
+
+func (f studioRTFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestStudioIntegrationsBugFilingAuthAndProviders(t *testing.T) {
+	workDir := t.TempDir()
+	srv := startTestStudioServer(t, Config{
+		WorkDir: workDir,
+		BaseURL: "https://staging.example.com",
+		TrackerConfig: &integrations.TrackerConfig{
+			JiraURL:     "https://jira.example.test",
+			JiraToken:   "jira-tok",
+			JiraProject: "PAY",
+		},
+		IntegrationsHTTPClient: &http.Client{
+			Transport: studioRTFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusCreated,
+					Body:       io.NopCloser(strings.NewReader(`{"id":"201","key":"PAY-888"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	})
+
+	srv.RegisterRun(&RunRecord{
+		RunID:         "run_bug_studio",
+		TestID:        "tst_studio_bug",
+		SpecFile:      "tests/promo.assay.json",
+		BaseURL:       "https://staging.example.com",
+		RecordedAtUTC: time.Now().UTC().Format(time.RFC3339),
+		Result: runner.RunResult{
+			RunID:      "run_bug_studio",
+			TestID:     "tst_studio_bug",
+			FinalState: runner.StateFailRecord,
+			Passed:     false,
+			ErrorCode:  "ASY-ASSERT-FAIL",
+			Error:      "promo HTTP 500",
+			Steps:      []runner.StepResult{{StepID: "s2", Order: 2, Passed: false}},
+		},
+		Triage: map[string]triage.TriageOutcome{
+			"tst_studio_bug": {
+				Report: triage.Report{
+					Category:            triage.CategoryProductBug,
+					Confidence:          0.95,
+					Summary:             "Backend HTTP 500 on promo endpoint",
+					CitedEvidenceIDs:    []string{"har_req#0"},
+					IsExpectationBroken: true,
+				},
+			},
+		},
+	})
+
+	// 1. Unauthenticated POST /api/v1/integrations/bugs returns 401.
+	unauthReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/integrations/bugs", strings.NewReader(`{"runId":"run_bug_studio","provider":"jira"}`))
+	unauthReq.Header.Set("Origin", srv.URL())
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthResp, err := newTestHTTPClient().Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth POST failed: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", unauthResp.StatusCode)
+	}
+
+	client := newAuthenticatedClient(t, srv)
+
+	// 2. Unsupported provider returns 400 ASY-INT-CONFIG.
+	badReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/integrations/bugs", strings.NewReader(`{"runId":"run_bug_studio","provider":"bugzilla"}`))
+	badReq.Header.Set("Origin", srv.URL())
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := client.Do(badReq)
+	if err != nil {
+		t.Fatalf("bad provider POST failed: %v", err)
+	}
+	badBody, _ := io.ReadAll(badResp.Body)
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(badBody), integrations.ErrCodeConfig) {
+		t.Fatalf("expected 400 %s, got status=%d body=%s", integrations.ErrCodeConfig, badResp.StatusCode, string(badBody))
+	}
+
+	// 3. Valid Jira filing returns 200 with created PAY-888 key and URL.
+	okReq, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/v1/integrations/bugs", strings.NewReader(`{"runId":"run_bug_studio","provider":"jira"}`))
+	okReq.Header.Set("Origin", srv.URL())
+	okReq.Header.Set("Content-Type", "application/json")
+	okResp, err := client.Do(okReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/integrations/bugs failed: %v", err)
+	}
+	okBody, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%s)", okResp.StatusCode, string(okBody))
+	}
+	var filed integrations.BugFilingResult
+	if err := json.Unmarshal(okBody, &filed); err != nil {
+		t.Fatalf("decode BugFilingResult: %v", err)
+	}
+	if !filed.Created || filed.IssueKey != "PAY-888" || !strings.Contains(filed.IssueURL, "PAY-888") {
+		t.Fatalf("unexpected Studio bug filing result: %+v", filed)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/generate"
 	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/triage"
@@ -54,6 +55,8 @@ type Config struct {
 	GenerateSnapshotSource generate.SnapshotSource
 	ExploreDriverFactory   func() (explore.ExploreDriver, error)
 	SnapshotProvider       SnapshotProvider
+	IntegrationsHTTPClient *http.Client
+	TrackerConfig          *integrations.TrackerConfig
 	FlakeStorePath         string
 	DefaultACFile          string
 	StaticFS               iofs.FS

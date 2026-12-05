@@ -165,6 +165,79 @@ describe('EvidenceTriageView (SCR-03) and HealDiffModal (SCR-04)', () => {
     expect(screen.getByText(/Self-Healing Blocked \(PRODUCT_BUG\)/)).toBeInTheDocument();
   });
 
+  it('files a Jira/Linear bug ticket on PRODUCT_BUG from SCR-03 and displays ticket link', async () => {
+    const bugRun: RunRecord = {
+      runId: 'run_bug_file_1',
+      testId: 'tst_bug_file',
+      specFile: 'tests/promo.assay.json',
+      recordedAtUtc: '2026-12-01T12:00:00Z',
+      result: {
+        runId: 'run_bug_file_1',
+        testId: 'tst_bug_file',
+        finalState: 'FAIL_RECORD',
+        passed: false,
+        llmCalls: 1,
+        llmCostUsd: 0.001,
+        stepsPassed: 0,
+        stepsTotal: 1,
+        durationMs: 250,
+        errorCode: 'ASY-ASSERT-FAIL',
+      },
+      triage: {
+        tst_bug_file: {
+          report: {
+            category: 'PRODUCT_BUG',
+            confidence: 0.96,
+            summary: 'Backend promo endpoint returned HTTP 500.',
+            citedEvidenceIds: ['har_req#0'],
+            isExpectationBroken: true,
+            recommendedNextAction: 'Fix backend promo service.',
+          },
+          source: 'role-05',
+          costUsd: 0.001,
+        },
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === '/api/v1/integrations/bugs' && init?.method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              provider: 'linear',
+              dryRun: false,
+              created: true,
+              issueKey: 'PAY-501',
+              issueUrl: 'https://linear.app/assay/issue/PAY-501',
+              draft: { title: 'Bug', markdownBody: 'Body', reproCommand: 'assay run tests/promo.assay.json' },
+            }),
+        };
+      }
+      throw new Error(`unexpected fetch ${String(input)}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <EvidenceTriageView
+        runs={[bugRun]}
+        selectedRun={bugRun}
+        onSelectRun={() => undefined}
+        approvals={[]}
+        onOpenHealDiff={() => undefined}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText('Issue tracker provider'), { target: { value: 'linear' } });
+    fireEvent.click(screen.getByRole('button', { name: 'File Bug to Jira/Linear' }));
+
+    await screen.findByText('PAY-501');
+    expect(screen.getByRole('link', { name: 'https://linear.app/assay/issue/PAY-501' })).toBeInTheDocument();
+
+    vi.unstubAllGlobals();
+  });
+
   it('locks Analyst commit on EXPECTATION_CHANGE and permits Lead approval', () => {
     const onDecide = vi.fn(async () => undefined);
     const item: ApprovalItem = {

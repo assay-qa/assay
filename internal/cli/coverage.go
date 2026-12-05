@@ -9,7 +9,13 @@ import (
 	"strings"
 
 	"github.com/assay-qa/assay/internal/coverage"
+	"github.com/assay-qa/assay/internal/integrations"
 )
+
+type coverageCLIReport struct {
+	coverage.Matrix
+	PushReport *integrations.CoveragePushReport `json:"pushReport,omitempty"`
+}
 
 func runCoverage(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	fs := flag.NewFlagSet("coverage", flag.ContinueOnError)
@@ -19,6 +25,8 @@ func runCoverage(args []string, stdout, stderr io.Writer, deps Dependencies) int
 	flakeStore := fs.String("flake-store", "", "Rolling FlakeRecord JSON store path (defaults to <dir>/.assay/flakes.json)")
 	configPath := fs.String("config", "", "Optional assay.config.json path for ROLE-07 semantic gap mapping")
 	syncRemote := fs.Bool("sync", false, "Sync remote Jira/Linear acceptance criteria via env credentials")
+	pushRemote := fs.Bool("push", false, "Push computed AC coverage summary comments back to Jira/Linear tickets (non-fatal on outage)")
+	pushProvider := fs.String("push-provider", "", "Target tracker for --push (jira|linear; auto-detected from env if omitted)")
 	failUncovered := fs.Bool("fail-uncovered", false, "Exit non-zero (1) if any acceptance criteria are UNCOVERED")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
@@ -26,7 +34,7 @@ func runCoverage(args []string, stdout, stderr io.Writer, deps Dependencies) int
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "Usage: assay coverage [--ac-file <path>] [--dir <path>] [--flake-store <path>] [--config <path>] [--sync] [--fail-uncovered] [--json]")
+		fmt.Fprintln(stderr, "Usage: assay coverage [--ac-file <path>] [--dir <path>] [--flake-store <path>] [--config <path>] [--sync] [--push] [--push-provider jira|linear] [--fail-uncovered] [--json]")
 		return ExitConfigOrInfra
 	}
 
@@ -78,8 +86,27 @@ func runCoverage(args []string, stdout, stderr io.Writer, deps Dependencies) int
 		return ExitConfigOrInfra
 	}
 
+	var pushRep *integrations.CoveragePushReport
+	if *pushRemote {
+		var rep integrations.CoveragePushReport
+		if deps.CoveragePush != nil {
+			rep = deps.CoveragePush(context.Background(), matrix, strings.TrimSpace(*pushProvider))
+		} else {
+			cfg := integrations.LoadTrackerConfigFromEnv()
+			rep = integrations.PushCoverageToTracker(context.Background(), matrix, strings.TrimSpace(*pushProvider), cfg, deps.BugHTTPClient)
+		}
+		pushRep = &rep
+		if len(rep.Warnings) > 0 {
+			matrix.Warnings = append(matrix.Warnings, rep.Warnings...)
+		}
+	}
+
 	if *jsonOut {
-		if code := writeJSON(stdout, matrix); code != ExitOK {
+		if pushRep != nil {
+			if code := writeJSON(stdout, coverageCLIReport{Matrix: matrix, PushReport: pushRep}); code != ExitOK {
+				return code
+			}
+		} else if code := writeJSON(stdout, matrix); code != ExitOK {
 			return code
 		}
 	} else {
@@ -98,6 +125,9 @@ func runCoverage(args []string, stdout, stderr io.Writer, deps Dependencies) int
 			}
 			fmt.Fprintf(stdout, "  %-16s %-26s run=%-11s flake=%5.1f%%  tests=%s\n",
 				entry.ACID, entry.Status, entry.LastRunStatus, entry.MaxFlakeScore, tests)
+		}
+		if pushRep != nil {
+			fmt.Fprintf(stdout, "  push (%s): created=%d updated=%d failed=%d\n", pushRep.Provider, pushRep.Pushed, pushRep.Updated, pushRep.Failed)
 		}
 		for _, w := range matrix.Warnings {
 			fmt.Fprintf(stdout, "  warning: %s\n", w)

@@ -118,9 +118,10 @@ assay run \
   --evidence-dir "${SMOKE_DIR}/evidence" \
   "${SMOKE_DIR}/smoke.assay.json"
 
-MANIFEST_COUNT="$(find "${SMOKE_DIR}/evidence" -name manifest.json | wc -l | tr -d ' ')"
+MANIFEST_COUNT="$(find "${SMOKE_DIR}/evidence" -name evidence.manifest.json | wc -l | tr -d ' ')"
 if [ "${MANIFEST_COUNT}" -lt 1 ]; then
-  echo "error: expected at least 1 evidence manifest.json in ${SMOKE_DIR}/evidence" >&2
+  echo "error: expected at least 1 evidence.manifest.json in ${SMOKE_DIR}/evidence" >&2
+  find "${SMOKE_DIR}/evidence" -maxdepth 3 >&2 || true
   exit 1
 fi
 

@@ -306,6 +306,7 @@ func (g *Generator) compileOutlinesToSpec(
 	var stepMeta []StepCompilationMeta
 	usedROLE02 := false
 	usedFallback := false
+	usedManualPick := false
 	order := 1
 
 	firstHasNav := len(outlines) > 0 && len(outlines[0].Steps) > 0 && isNavAction(outlines[0].Steps[0].Action)
@@ -376,6 +377,8 @@ func (g *Generator) compileOutlinesToSpec(
 				}
 				if okRole02 {
 					usedROLE02 = true
+				} else if cMeta.NeedsManualPick {
+					usedManualPick = true
 				} else {
 					usedFallback = true
 				}
@@ -415,8 +418,12 @@ func (g *Generator) compileOutlinesToSpec(
 
 	compilerSource := "deterministic-fallback"
 	switch {
-	case usedROLE02 && usedFallback:
+	case usedROLE02 && (usedFallback || usedManualPick):
 		compilerSource = "mixed"
+	case usedManualPick && usedFallback:
+		compilerSource = "mixed"
+	case usedManualPick:
+		compilerSource = "paused-manual-pick"
 	case usedROLE02:
 		compilerSource = "role-02"
 	}
@@ -439,27 +446,38 @@ func (g *Generator) compileInteractiveStep(
 	res *Result,
 ) (compiledInteractiveResult, bool, error) {
 	if g.router != nil {
-		payload := map[string]any{
-			"intentStep":    oStep.Intent,
-			"action":        oStep.Action,
-			"targetHint":    oStep.TargetHint,
-			"inputValue":    oStep.InputValue,
-			"targetUrl":     req.URL,
-			"snapshotNodes": truncateSnapshotNodes(nodes, 60),
-		}
-		inv, err := g.router.InvokeRole(ctx, model.InvokeRequest{
-			RoleID:           model.RoleActor,
-			System:           Role02SystemPrompt,
-			Origin:           req.URL,
-			UntrustedPayload: payload,
-		})
-		if err != nil {
-			if isUnconfiguredRoleError(err) {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("ROLE-02 not configured in router (%v); using deterministic locator compilation", err))
-			} else {
-				return compiledInteractiveResult{}, false, err
+		var lastErr error
+		unconfigured := false
+		for attempt := 1; attempt <= MaxRole02StepAttempts; attempt++ {
+			payload := map[string]any{
+				"intentStep":    oStep.Intent,
+				"action":        oStep.Action,
+				"targetHint":    oStep.TargetHint,
+				"inputValue":    oStep.InputValue,
+				"targetUrl":     req.URL,
+				"attempt":       attempt,
+				"snapshotNodes": truncateSnapshotNodes(nodes, 60),
 			}
-		} else {
+			if attempt > 1 && lastErr != nil {
+				payload["previousError"] = lastErr.Error()
+			}
+			inv, err := g.router.InvokeRole(ctx, model.InvokeRequest{
+				RoleID:           model.RoleActor,
+				System:           Role02SystemPrompt,
+				Origin:           req.URL,
+				UntrustedPayload: payload,
+			})
+			if err != nil {
+				if isUnconfiguredRoleError(err) {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("ROLE-02 not configured in router (%v); using deterministic locator compilation", err))
+					unconfigured = true
+					break
+				}
+				lastErr = err
+				meta.Attempts = attempt
+				continue
+			}
+
 			res.TokensIn += inv.TokensIn
 			res.TokensOut += inv.TokensOut
 			res.CostUSD += inv.CostUSD
@@ -468,7 +486,9 @@ func (g *Generator) compileInteractiveStep(
 
 			decoded, decErr := decodeRole02Output(inv.Data)
 			if decErr != nil {
-				return compiledInteractiveResult{}, false, fmt.Errorf("decode ROLE-02 output: %w", decErr)
+				lastErr = fmt.Errorf("decode ROLE-02 output: %w", decErr)
+				meta.Attempts = attempt
+				continue
 			}
 
 			action := strings.ToLower(strings.TrimSpace(decoded.Command))
@@ -484,13 +504,16 @@ func (g *Generator) compileInteractiveStep(
 				action,
 			)
 			if sanErr != nil {
-				return compiledInteractiveResult{}, false, sanErr
+				lastErr = sanErr
+				meta.Attempts = attempt
+				continue
 			}
 
 			input := buildStepInput(action, oStep, decoded.Args, sanitizedTarget, nodes)
 			meta.Source = "role-02"
 			meta.Confidence = decoded.Confidence
 			meta.RequiresHeaded = decoded.RequiresHeaded
+			meta.Attempts = attempt
 
 			return compiledInteractiveResult{
 				Action:         action,
@@ -498,6 +521,40 @@ func (g *Generator) compileInteractiveStep(
 				Input:          input,
 				RequiresHeaded: decoded.RequiresHeaded,
 			}, true, nil
+		}
+
+		if !unconfigured && lastErr != nil {
+			if !req.AllowManualTakeover {
+				return compiledInteractiveResult{}, false, lastErr
+			}
+			action := strings.ToLower(strings.TrimSpace(oStep.Action))
+			if action == "" {
+				action = inferActionFromIntent(oStep.Intent)
+			}
+			var target *spec.Target
+			label := firstNonEmptyString(oStep.TargetHint, oStep.Intent)
+			if label != "" && actionRequiresTarget(action) {
+				target = &spec.Target{
+					Primary: spec.Locator{By: "text", Value: label},
+				}
+			}
+			var emptyTarget spec.Target
+			if target != nil {
+				emptyTarget = *target
+			}
+			reason := fmt.Sprintf("ROLE-02 failed after %d attempts (%v). Use Pick Element to bind a durable locator.", MaxRole02StepAttempts, lastErr)
+			meta.Source = "paused-manual-pick"
+			meta.Confidence = 0
+			meta.Attempts = MaxRole02StepAttempts
+			meta.NeedsManualPick = true
+			meta.ManualPickReason = reason
+			meta.Warning = reason
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s paused for manual Pick Element takeover: %s", meta.StepID, reason))
+			return compiledInteractiveResult{
+				Action: action,
+				Target: target,
+				Input:  buildStepInput(action, oStep, nil, emptyTarget, nodes),
+			}, false, nil
 		}
 	}
 

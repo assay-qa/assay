@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { APIError, fetchCoverage } from '../lib/api';
+import { formatErrorWithGuidance } from '../lib/errorCatalog';
 import type { CoverageEntry, CoverageResponse, CoverageStatus } from '../types/assay';
 
 type FilterMode =
@@ -54,13 +55,13 @@ export function CoverageDashboardView({
       const res = await fetchCoverage(targetFile);
       setData(res);
     } catch (err) {
-      const msg =
+      const raw =
         err instanceof APIError
           ? `${err.errorCode}: ${err.message}`
           : err instanceof Error
             ? err.message
             : 'Unable to load coverage matrix';
-      setErrorMsg(msg);
+      setErrorMsg(formatErrorWithGuidance(raw));
     } finally {
       setLoading(false);
     }
@@ -197,13 +198,13 @@ export function CoverageDashboardView({
               <table className="locator-table" aria-label="AC coverage matrix">
                 <thead>
                   <tr>
-                    <th>Story / AC</th>
-                    <th>Requirement</th>
-                    <th>Status</th>
-                    <th>Linked Tests</th>
-                    <th>Last Run</th>
-                    <th>Flake</th>
-                    <th>Action</th>
+                    <th scope="col">Story / AC</th>
+                    <th scope="col">Requirement</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Linked Tests</th>
+                    <th scope="col">Last Run</th>
+                    <th scope="col">Flake</th>
+                    <th scope="col">Action</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -275,11 +276,11 @@ export function CoverageDashboardView({
               <table className="locator-table" aria-label="Flake governance table">
                 <thead>
                   <tr>
-                    <th>Test ID</th>
-                    <th>Flake Status</th>
-                    <th>Flake Score</th>
-                    <th>Flips / Runs</th>
-                    <th>Quarantined</th>
+                    <th scope="col">Test ID</th>
+                    <th scope="col">Flake Status</th>
+                    <th scope="col">Flake Score</th>
+                    <th scope="col">Flips / Runs</th>
+                    <th scope="col">Quarantined</th>
                   </tr>
                 </thead>
                 <tbody>

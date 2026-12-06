@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Assertion, AssertionMode, Step, Target, TestSpec, ValidationError } from '../types/assay';
+import { formatErrorWithGuidance } from '../lib/errorCatalog';
 import { validateSpec } from '../lib/validateSpec';
 
 interface WorkspaceViewProps {
@@ -9,6 +10,12 @@ interface WorkspaceViewProps {
   onSaveSpec: (next: TestSpec) => Promise<void>;
   saving: boolean;
   wsStatus: string;
+  reconnectAttempt?: number;
+  reconnectedNotice?: string | null;
+  iframeNotice?: string | null;
+  onDismissIframeNotice?: () => void;
+  pickStepId?: string | null;
+  onCompletePick?: () => void;
   recording: boolean;
   acksSent: number;
   lastFrameUrl?: string;
@@ -34,6 +41,12 @@ export function WorkspaceView({
   onSaveSpec,
   saving,
   wsStatus,
+  reconnectAttempt = 0,
+  reconnectedNotice = null,
+  iframeNotice = null,
+  onDismissIframeNotice,
+  pickStepId = null,
+  onCompletePick,
   recording,
   acksSent,
   lastFrameUrl,
@@ -170,6 +183,13 @@ export function WorkspaceView({
     onViewportInput('click', x, y);
   };
 
+  const wsButtonLabel =
+    wsStatus === 'connected'
+      ? 'Disconnect Stream'
+      : wsStatus === 'reconnecting'
+        ? 'Cancel Reconnect'
+        : 'Connect Stream';
+
   return (
     <div className="split-workbench">
       <section className="pane" aria-label="Intent and JSON Editor">
@@ -228,64 +248,72 @@ export function WorkspaceView({
           </div>
 
           {validationErrors.length > 0 && (
-            <div className="notice-bar error">
+            <div className="notice-bar error" role="alert">
               <span>
-                ASY-SCHEMA-001: {validationErrors[0].path} — {validationErrors[0].message}
+                {formatErrorWithGuidance(`ASY-SCHEMA-001: ${validationErrors[0].path} — ${validationErrors[0].message}`)}
               </span>
             </div>
           )}
           {jsonErr && (
-            <div className="notice-bar error">
+            <div className="notice-bar error" role="alert">
               <span>JSON Error: {jsonErr}</span>
             </div>
           )}
 
           {editorMode === 'intent' ? (
             <div className="step-list">
-              {spec.steps.map((st, idx) => (
-                <div
-                  key={st.id}
-                  className={`step-row ${idx === selectedStepIdx ? 'selected' : ''}`}
-                  onClick={() => setSelectedStepIdx(idx)}
-                >
-                  <div className="step-head">
-                    <span className="step-order tabular">[{st.order}]</span>
-                    <input
-                      className="step-intent-input"
-                      value={st.intent}
-                      onChange={(e) => updateStepIntent(idx, e.target.value)}
-                      aria-label={`Intent for ${st.id}`}
-                    />
-                  </div>
-                  <div className="step-meta">
-                    <span>
-                      action=<strong>{st.action}</strong>
-                    </span>
-                    <span>
-                      target=<span className="mono">{summarizeTarget(st.target)}</span>
-                    </span>
-                    {st.target?.fallbacks && st.target.fallbacks.length > 0 && (
-                      <span className="tabular">+{st.target.fallbacks.length} fallback(s)</span>
-                    )}
-                    {st.input?.isSecret && <span>input=MASKED</span>}
-                  </div>
-                  {st.assertions && st.assertions.length > 0 && (
-                    <div className="assertion-list">
-                      {st.assertions.map((a) => (
-                        <div key={a.id} className="assertion-item">
-                          <span>
-                            <span className={`mode-badge ${a.mode}`}>
-                              {a.mode === 'hard' ? 'HARD ($0)' : 'SOFT (AI)'}
-                            </span>{' '}
-                            {a.kind} {a.expected !== undefined ? `= ${String(a.expected)}` : ''}
-                          </span>
-                          {a.acClauseId && <span style={{ color: 'var(--text-muted)' }}>{a.acClauseId}</span>}
-                        </div>
-                      ))}
+              {spec.steps.map((st, idx) => {
+                const isSelected = idx === selectedStepIdx || st.id === pickStepId;
+                return (
+                  <div key={st.id} className={`step-row ${isSelected ? 'selected' : ''}`}>
+                    <div className="step-head">
+                      <button
+                        type="button"
+                        className="step-row-select tabular"
+                        aria-pressed={isSelected}
+                        aria-label={`Select step ${st.order} (${st.id})`}
+                        onClick={() => setSelectedStepIdx(idx)}
+                      >
+                        [{st.order}] {st.id}
+                      </button>
+                      <input
+                        className="step-intent-input"
+                        value={st.intent}
+                        onFocus={() => setSelectedStepIdx(idx)}
+                        onChange={(e) => updateStepIntent(idx, e.target.value)}
+                        aria-label={`Intent for ${st.id}`}
+                      />
                     </div>
-                  )}
-                </div>
-              ))}
+                    <div className="step-meta">
+                      <span>
+                        action=<strong>{st.action}</strong>
+                      </span>
+                      <span>
+                        target=<span className="mono">{summarizeTarget(st.target)}</span>
+                      </span>
+                      {st.target?.fallbacks && st.target.fallbacks.length > 0 && (
+                        <span className="tabular">+{st.target.fallbacks.length} fallback(s)</span>
+                      )}
+                      {st.input?.isSecret && <span>input=MASKED</span>}
+                    </div>
+                    {st.assertions && st.assertions.length > 0 && (
+                      <div className="assertion-list">
+                        {st.assertions.map((a) => (
+                          <div key={a.id} className="assertion-item">
+                            <span>
+                              <span className={`mode-badge ${a.mode}`}>
+                                {a.mode === 'hard' ? 'HARD ($0)' : 'SOFT (AI)'}
+                              </span>{' '}
+                              {a.kind} {a.expected !== undefined ? `= ${String(a.expected)}` : ''}
+                            </span>
+                            {a.acClauseId && <span style={{ color: 'var(--text-muted)' }}>{a.acClauseId}</span>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
               <div>
                 <button type="button" className="btn-secondary" onClick={addStep}>
                   + Add Step
@@ -312,7 +340,7 @@ export function WorkspaceView({
               pacing: ack {acksSent}
             </span>
             <button type="button" className="btn-secondary" onClick={onToggleWS}>
-              {wsStatus === 'connected' ? 'Disconnect Stream' : 'Connect Stream'}
+              {wsButtonLabel}
             </button>
             <button type="button" className="btn-primary" onClick={onToggleRecord}>
               {recording ? 'Stop Recording' : 'Record Steps'}
@@ -321,6 +349,49 @@ export function WorkspaceView({
         </div>
 
         <div className="pane-body">
+          {wsStatus === 'reconnecting' && (
+            <div className="notice-bar" role="status" aria-live="polite" data-testid="ws-reconnect-banner">
+              <span>
+                Stream reconnecting (attempt {reconnectAttempt}) — {spec.steps.length} recorded step(s) preserved.
+              </span>
+            </div>
+          )}
+
+          {reconnectedNotice && wsStatus === 'connected' && (
+            <div className="notice-bar success" role="status" aria-live="polite">
+              <span>{reconnectedNotice}</span>
+            </div>
+          )}
+
+          {pickStepId && (
+            <div className="lead-banner" role="status" aria-live="polite" style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span>
+                  Pick Element Takeover active for <strong>{pickStepId}</strong>: click target control in the Live
+                  Viewport or adjust step locator.
+                </span>
+                {onCompletePick && (
+                  <button type="button" className="btn-secondary" onClick={onCompletePick}>
+                    Done Picking
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {iframeNotice && (
+            <div className="lead-banner" role="status" aria-live="polite" style={{ marginBottom: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span>Cross-Origin Iframe Blocked Inspection: {iframeNotice}</span>
+                {onDismissIframeNotice && (
+                  <button type="button" className="btn-secondary" onClick={onDismissIframeNotice}>
+                    Dismiss
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div
             className="viewport-frame"
             onClick={handleViewportClick}
@@ -328,7 +399,8 @@ export function WorkspaceView({
             tabIndex={0}
             aria-label="Live browser stream viewport"
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
                 onViewportInput('click', 150, 220);
               }
             }}
@@ -351,6 +423,29 @@ export function WorkspaceView({
               )}
             </div>
           </div>
+
+          <details className="iframe-guidance" data-testid="cross-origin-iframe-guidance">
+            <summary>Cross-Origin Iframe Guidance (PRD §11.2)</summary>
+            <p className="iframe-guidance-intro">
+              Browser security isolates third-party cross-origin iframes from out-of-band AX tree inspection
+              (including payment widgets and embedded SSO frames). Use one of these Assay patterns instead of brittle
+              iframe selectors:
+            </p>
+            <ul className="iframe-guidance-list">
+              <li>
+                <strong>Third-party payment / captcha widgets:</strong> configure{' '}
+                <code>environment.networkMocks</code> to deterministically stub widget calls in staging.
+              </li>
+              <li>
+                <strong>External IdP / SSO widgets:</strong> supply a pre-authenticated{' '}
+                <code>authStatePath</code> (<code>--auth-state</code>) stored behind your egress firewall.
+              </li>
+              <li>
+                <strong>Rendered widget visual verification:</strong> attach a <code>soft</code> (
+                <code>visual_judge</code>) assertion to verify layout visually without DOM injection.
+              </li>
+            </ul>
+          </details>
 
           <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
             <input
@@ -376,10 +471,10 @@ export function WorkspaceView({
             </h3>
             <div className="picker-grid">
               <div>
-                <label style={{ display: 'block', fontSize: 'var(--text-sm)', marginBottom: 4 }}>
+                <span id="assertion-mode-label" className="field-label">
                   Assertion Mode
-                </label>
-                <div className="segmented" role="group" aria-label="Assertion mode">
+                </span>
+                <div className="segmented" role="group" aria-labelledby="assertion-mode-label">
                   <button
                     type="button"
                     aria-pressed={assertMode === 'hard'}

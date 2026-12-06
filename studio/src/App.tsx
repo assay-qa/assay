@@ -3,6 +3,7 @@ import {
   APIError,
   decideApproval,
   fetchHealth,
+  getRecorderSteps,
   listApprovals,
   listRuns,
   listSpecs,
@@ -12,8 +13,9 @@ import {
   triggerRun,
 } from './lib/api';
 import { STARTER_SPEC } from './lib/defaults';
-import { StudioWSClient } from './lib/wsClient';
-import type { ApprovalItem, ApproverRole, RunRecord, TestSpec } from './types/assay';
+import { formatErrorWithGuidance } from './lib/errorCatalog';
+import { StudioWSClient, type WSConnectionStatus } from './lib/wsClient';
+import type { ApprovalItem, ApproverRole, RunRecord, Step, TestSpec } from './types/assay';
 import { WorkspaceView } from './components/WorkspaceView';
 import { GenerateWizardView } from './components/GenerateWizardView';
 import { CoverageDashboardView } from './components/CoverageDashboardView';
@@ -22,7 +24,52 @@ import { HealDiffModal } from './components/HealDiffModal';
 
 type ScreenTab = 'workspace' | 'generate' | 'coverage' | 'triage' | 'approvals';
 
-export function App() {
+const DRAFT_STORAGE_PREFIX = 'assay.studio.draft:';
+
+function stepSignature(st: Step): string {
+  const primary = st.target?.primary;
+  return `${st.action}|${st.intent.trim()}|${primary?.by ?? ''}|${primary?.role ?? ''}|${primary?.name ?? ''}|${primary?.value ?? ''}|${st.input?.url ?? ''}`;
+}
+
+export function mergePreservedSteps(existing: Step[], incoming: Step[]): Step[] {
+  const result: Step[] = [...existing];
+  const seenSigs = new Set(existing.map(stepSignature));
+  for (const cand of incoming) {
+    const sig = stepSignature(cand);
+    const idExists = Boolean(cand.id && result.some((item) => item.id === cand.id && stepSignature(item) === sig));
+    if (idExists || seenSigs.has(sig)) {
+      continue;
+    }
+    seenSigs.add(sig);
+    const nextOrder = result.length + 1;
+    result.push({
+      ...cand,
+      order: nextOrder,
+      id: `step_${nextOrder}`,
+    });
+  }
+  return result.map((st, idx) => ({
+    ...st,
+    order: idx + 1,
+    id: st.id || `step_${idx + 1}`,
+  }));
+}
+
+function persistSpecDraft(specPath: string, spec: TestSpec): void {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(`${DRAFT_STORAGE_PREFIX}${specPath}`, JSON.stringify(spec));
+    }
+  } catch {
+    // Ignore storage quota or sandbox restrictions.
+  }
+}
+
+export interface AppProps {
+  wsFactory?: (url: string) => WebSocket;
+}
+
+export function App({ wsFactory }: AppProps = {}) {
   const [screen, setScreen] = useState<ScreenTab>('workspace');
   const [envLabel, setEnvLabel] = useState('local');
   const [specsList, setSpecsList] = useState<string[]>(['tests/smoke.assay.json']);
@@ -33,13 +80,15 @@ export function App() {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
 
-  const [wsStatus, setWsStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'closed' | 'error'>(
-    'disconnected',
-  );
+  const [wsStatus, setWsStatus] = useState<WSConnectionStatus>('disconnected');
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [reconnectedNotice, setReconnectedNotice] = useState<string | null>(null);
+  const [iframeNotice, setIframeNotice] = useState<string | null>(null);
   const [recording, setRecording] = useState(true);
   const [acksSent, setAcksSent] = useState(0);
   const [lastFrameUrl, setLastFrameUrl] = useState<string | undefined>(undefined);
   const [lastFrameData, setLastFrameData] = useState<string | undefined>(undefined);
+  const [pendingPickStepId, setPendingPickStepId] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
@@ -49,6 +98,10 @@ export function App() {
   const [draftAcSeed, setDraftAcSeed] = useState<{ acText: string; storyId?: string } | null>(null);
 
   const wsRef = useRef<StudioWSClient | null>(null);
+  const recordingRef = useRef(recording);
+  recordingRef.current = recording;
+  const specPathRef = useRef(specPath);
+  specPathRef.current = specPath;
 
   const refreshApprovalsAndRuns = async () => {
     try {
@@ -97,16 +150,24 @@ export function App() {
     };
   }, []);
 
+  const handleSpecChange = (nextSpec: TestSpec) => {
+    setSpec(nextSpec);
+    persistSpecDraft(specPathRef.current, nextSpec);
+  };
+
   const handleSelectSpecPath = async (nextPath: string) => {
     setSpecPath(nextPath);
     try {
       const loaded = await readSpecFile(nextPath);
-      setSpec(JSON.parse(loaded.content) as TestSpec);
+      const parsed = JSON.parse(loaded.content) as TestSpec;
+      setSpec(parsed);
+      persistSpecDraft(nextPath, parsed);
       setNotice(null);
     } catch (err) {
+      const raw = err instanceof APIError ? `${err.errorCode}: ${err.message}` : err instanceof Error ? err.message : 'Unable to load spec';
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to load spec',
+        text: formatErrorWithGuidance(raw),
       });
     }
   };
@@ -115,12 +176,13 @@ export function App() {
     setSaving(true);
     try {
       await saveSpecFile(specPath, JSON.stringify(nextSpec, null, 2));
-      setSpec(nextSpec);
+      handleSpecChange(nextSpec);
       setNotice({ kind: 'success', text: `Saved ${specPath}` });
     } catch (err) {
+      const raw = err instanceof APIError ? `${err.errorCode}: ${err.message}` : err instanceof Error ? err.message : 'Save failed';
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Save failed',
+        text: formatErrorWithGuidance(raw),
       });
     } finally {
       setSaving(false);
@@ -141,15 +203,16 @@ export function App() {
         kind: rec.result.passed ? 'success' : 'error',
         text: rec.result.passed
           ? `PASS ${rec.testId} ($${rec.result.llmCostUsd.toFixed(4)} LLM cost)`
-          : `FAIL ${rec.testId} [${rec.result.errorCode || rec.result.finalState}]`,
+          : formatErrorWithGuidance(`FAIL ${rec.testId} [${rec.result.errorCode || rec.result.finalState}]`),
       });
       if (!rec.result.passed) {
         setScreen('triage');
       }
     } catch (err) {
+      const raw = err instanceof APIError ? `${err.errorCode}: ${err.message}` : err instanceof Error ? err.message : 'Run trigger failed';
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Run trigger failed',
+        text: formatErrorWithGuidance(raw),
       });
     } finally {
       setRunning(false);
@@ -157,18 +220,52 @@ export function App() {
   };
 
   const handleToggleWS = async () => {
-    if (wsStatus === 'connected' || wsStatus === 'connecting') {
+    if (wsStatus === 'connected' || wsStatus === 'connecting' || wsStatus === 'reconnecting') {
       wsRef.current?.close();
       wsRef.current = null;
+      setReconnectAttempt(0);
+      setReconnectedNotice(null);
       setWsStatus('disconnected');
       return;
     }
+    setReconnectedNotice(null);
     const client = new StudioWSClient({
       onStatus: (s, detail) => {
         setWsStatus(s);
-        if (s === 'error' && detail) {
-          setNotice({ kind: 'error', text: detail });
+        if (s === 'connected') {
+          setReconnectAttempt(0);
         }
+        if (s === 'error' && detail) {
+          setNotice({ kind: 'error', text: formatErrorWithGuidance(detail) });
+        }
+      },
+      onReconnectAttempt: (attempt) => {
+        setReconnectAttempt(attempt);
+      },
+      onReconnected: async (attemptsTaken) => {
+        setReconnectAttempt(0);
+        let syncedCount = 0;
+        try {
+          const recorderRes = await getRecorderSteps();
+          if (Array.isArray(recorderRes.steps) && recorderRes.steps.length > 0) {
+            setSpec((prev) => {
+              const merged = mergePreservedSteps(prev.steps, recorderRes.steps);
+              syncedCount = merged.length;
+              const next = { ...prev, steps: merged };
+              persistSpecDraft(specPathRef.current, next);
+              return next;
+            });
+          }
+          await setRecordingState(recordingRef.current);
+        } catch {
+          // Local recorded steps are already preserved in state even when REST sync fails.
+        }
+        setReconnectedNotice(
+          `Stream reconnected after ${attemptsTaken || 1} attempt(s)${syncedCount > 0 ? ` — ${syncedCount} step(s) preserved` : ' — recorded steps preserved'}.`,
+        );
+      },
+      onIframeNotice: (detail) => {
+        setIframeNotice(detail);
       },
       onFrame: (f) => {
         setLastFrameData(f.data);
@@ -178,20 +275,28 @@ export function App() {
         setAcksSent((c) => c + 1);
       },
       onRecordedStep: (step) => {
-        setSpec((prev) => ({
-          ...prev,
-          steps: [...prev.steps, { ...step, order: prev.steps.length + 1, id: `step_${prev.steps.length + 1}` }],
-        }));
+        setSpec((prev) => {
+          const merged = mergePreservedSteps(prev.steps, [step]);
+          const next = { ...prev, steps: merged };
+          persistSpecDraft(specPathRef.current, next);
+          return next;
+        });
       },
     });
     wsRef.current = client;
     try {
-      await client.connect();
+      await client.connect(wsFactory);
     } catch (err) {
       setWsStatus('error');
+      const raw =
+        err instanceof APIError
+          ? `${err.errorCode}: ${err.message}`
+          : err instanceof Error
+            ? err.message
+            : 'Unable to connect authenticated WebSocket stream';
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Unable to connect authenticated WebSocket stream',
+        text: formatErrorWithGuidance(raw),
       });
     }
   };
@@ -234,13 +339,13 @@ export function App() {
       });
       await handleSelectSpecPath(specPath);
     } catch (err) {
-      const msg =
+      const raw =
         err instanceof APIError
           ? `${err.errorCode}: ${err.message}`
           : err instanceof Error
             ? err.message
             : 'Approval request failed';
-      setModalError(msg);
+      setModalError(raw);
     } finally {
       setModalBusy(false);
     }
@@ -248,13 +353,18 @@ export function App() {
 
   return (
     <div className="studio-shell">
+      <a className="skip-link" href="#studio-main">
+        Skip to main content
+      </a>
+
       <header className="topbar">
         <div className="topbar-left">
-          <span className="brand-wordmark">Assay Studio</span>
+          <h1 className="brand-title">Assay Studio</h1>
           <nav className="segmented" aria-label="Studio screens">
             <button
               type="button"
               aria-pressed={screen === 'workspace'}
+              aria-current={screen === 'workspace' ? 'page' : undefined}
               onClick={() => setScreen('workspace')}
             >
               Workspace
@@ -262,6 +372,7 @@ export function App() {
             <button
               type="button"
               aria-pressed={screen === 'generate'}
+              aria-current={screen === 'generate' ? 'page' : undefined}
               onClick={() => setScreen('generate')}
             >
               Generate (AC)
@@ -269,6 +380,7 @@ export function App() {
             <button
               type="button"
               aria-pressed={screen === 'coverage'}
+              aria-current={screen === 'coverage' ? 'page' : undefined}
               onClick={() => setScreen('coverage')}
             >
               Coverage &amp; Flakes
@@ -276,13 +388,15 @@ export function App() {
             <button
               type="button"
               aria-pressed={screen === 'triage'}
+              aria-current={screen === 'triage' ? 'page' : undefined}
               onClick={() => setScreen('triage')}
             >
-              Evidence & Triage ({runs.length})
+              Evidence &amp; Triage ({runs.length})
             </button>
             <button
               type="button"
               aria-pressed={screen === 'approvals'}
+              aria-current={screen === 'approvals' ? 'page' : undefined}
               onClick={() => setScreen('approvals')}
             >
               Heal Reviews ({approvals.length})
@@ -310,9 +424,13 @@ export function App() {
         </div>
       </header>
 
-      <main className="main-area">
+      <main className="main-area" id="studio-main" tabIndex={-1}>
         {notice && (
-          <div className={`notice-bar ${notice.kind === 'error' ? 'error' : notice.kind === 'success' ? 'success' : ''}`}>
+          <div
+            className={`notice-bar ${notice.kind === 'error' ? 'error' : notice.kind === 'success' ? 'success' : ''}`}
+            role={notice.kind === 'error' ? 'alert' : 'status'}
+            aria-live={notice.kind === 'error' ? 'assertive' : 'polite'}
+          >
             <span>{notice.text}</span>
             <button type="button" className="btn-secondary" style={{ height: 26 }} onClick={() => setNotice(null)}>
               Dismiss
@@ -324,10 +442,16 @@ export function App() {
           <WorkspaceView
             specPath={specPath}
             spec={spec}
-            onChangeSpec={setSpec}
+            onChangeSpec={handleSpecChange}
             onSaveSpec={handleSaveSpec}
             saving={saving}
             wsStatus={wsStatus}
+            reconnectAttempt={reconnectAttempt}
+            reconnectedNotice={reconnectedNotice}
+            iframeNotice={iframeNotice}
+            onDismissIframeNotice={() => setIframeNotice(null)}
+            pickStepId={pendingPickStepId}
+            onCompletePick={() => setPendingPickStepId(null)}
             recording={recording}
             acksSent={acksSent}
             lastFrameUrl={lastFrameUrl}
@@ -344,9 +468,20 @@ export function App() {
             initialStoryId={draftAcSeed?.storyId}
             onOpenCompiledSpec={(nextPath, nextSpec, noticeText) => {
               setSpecPath(nextPath);
-              setSpec(nextSpec);
+              handleSpecChange(nextSpec);
               setSpecsList((prev) => (prev.includes(nextPath) ? prev : [nextPath, ...prev]));
               setNotice({ kind: 'success', text: noticeText });
+              setScreen('workspace');
+            }}
+            onStartViewportPick={(nextPath, nextSpec, stepId) => {
+              setSpecPath(nextPath);
+              handleSpecChange(nextSpec);
+              setSpecsList((prev) => (prev.includes(nextPath) ? prev : [nextPath, ...prev]));
+              setPendingPickStepId(stepId);
+              setNotice({
+                kind: 'info',
+                text: `Pick Element active for ${stepId}: bind a durable locator from the Live Viewport or step inspector.`,
+              });
               setScreen('workspace');
             }}
           />
@@ -399,7 +534,11 @@ export function App() {
               ) : (
                 <div className="step-list">
                   {approvals.map((item) => (
-                    <div key={item.id} className="step-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div
+                      key={item.id}
+                      className="step-row"
+                      style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+                    >
                       <div>
                         <div style={{ fontWeight: 600 }}>
                           {item.testId} · {item.draft.specFile}

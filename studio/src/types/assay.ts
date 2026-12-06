@@ -315,6 +315,9 @@ export interface StepCompilationMeta {
   source: string;
   confidence: number;
   requiresHeaded: boolean;
+  attempts?: number;
+  needsManualPick?: boolean;
+  manualPickReason?: string;
   warning?: string;
 }
 
@@ -338,6 +341,7 @@ export interface GenerateRequest {
   draftOnly?: boolean;
   savePath?: string;
   images?: ImageAttachment[];
+  allowManualTakeover?: boolean;
 }
 
 export interface GenerateResponse {

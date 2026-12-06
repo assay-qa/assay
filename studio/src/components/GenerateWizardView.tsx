@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { APIError, exploreSite, generateSpec, saveSpecFile } from '../lib/api';
+import { formatErrorWithGuidance } from '../lib/errorCatalog';
 import { validateSpec } from '../lib/validateSpec';
 import type {
   ACItem,
@@ -7,6 +8,7 @@ import type {
   GenerateResponse,
   ImageAttachment,
   Locator,
+  LocatorStrategy,
   TestOutline,
   TestSpec,
 } from '../types/assay';
@@ -40,7 +42,10 @@ interface GenerateWizardViewProps {
   initialAcText?: string;
   initialStoryId?: string;
   onOpenCompiledSpec: (path: string, spec: TestSpec, noticeText: string) => void;
+  onStartViewportPick?: (path: string, spec: TestSpec, stepId: string) => void;
 }
+
+const EPHEMERAL_REF_RE = /^@(?:snap:)?e\d+$/i;
 
 function formatLocator(loc?: Locator): string {
   if (!loc) return 'none';
@@ -55,6 +60,7 @@ export function GenerateWizardView({
   initialAcText,
   initialStoryId,
   onOpenCompiledSpec,
+  onStartViewportPick,
 }: GenerateWizardViewProps) {
   const [sourceMode, setSourceMode] = useState<SourceMode>('ac_text');
   const [storyId, setStoryId] = useState(initialStoryId ?? '');
@@ -84,6 +90,13 @@ export function GenerateWizardView({
   } | null>(null);
 
   const [compiledResult, setCompiledResult] = useState<GenerateResponse | null>(null);
+  const [pickingStepId, setPickingStepId] = useState<string | null>(null);
+  const [pickBy, setPickBy] = useState<LocatorStrategy>('testid');
+  const [pickValue, setPickValue] = useState('');
+  const [pickRole, setPickRole] = useState('button');
+  const [pickName, setPickName] = useState('');
+  const [pickError, setPickError] = useState<string | null>(null);
+  const [pickNotice, setPickNotice] = useState<string | null>(null);
   const [exploreDomains, setExploreDomains] = useState(() => {
     try {
       if (defaultBaseUrl) {
@@ -196,14 +209,17 @@ export function GenerateWizardView({
       const res = await generateSpec(buildPayload(true));
       applyResponse(res, true);
       setCompiledResult(null);
+      setPickingStepId(null);
+      setPickError(null);
+      setPickNotice(null);
     } catch (err) {
-      const msg =
+      const raw =
         err instanceof APIError
           ? `${err.errorCode}: ${err.message}`
           : err instanceof Error
             ? err.message
             : 'Outline drafting failed';
-      setErrorMsg(msg);
+      setErrorMsg(formatErrorWithGuidance(raw));
     } finally {
       setBusyMode(null);
     }
@@ -216,18 +232,22 @@ export function GenerateWizardView({
       const base = buildPayload(false);
       const res = await generateSpec({
         ...base,
+        allowManualTakeover: true,
         selectedAcIds: useExistingOutlines && selectedAcIds.length > 0 ? selectedAcIds : undefined,
         outlines: useExistingOutlines && outlines.length > 0 ? outlines : undefined,
       });
       applyResponse(res, !useExistingOutlines);
+      setPickingStepId(null);
+      setPickError(null);
+      setPickNotice(null);
     } catch (err) {
-      const msg =
+      const raw =
         err instanceof APIError
           ? `${err.errorCode}: ${err.message}`
           : err instanceof Error
             ? err.message
             : 'Spec compilation failed';
-      setErrorMsg(msg);
+      setErrorMsg(formatErrorWithGuidance(raw));
     } finally {
       setBusyMode(null);
     }
@@ -246,13 +266,13 @@ export function GenerateWizardView({
         `Generated and saved ${cleanPath} (${compiledResult.spec.steps.length} steps)`,
       );
     } catch (err) {
-      const msg =
+      const raw =
         err instanceof APIError
           ? `${err.errorCode}: ${err.message}`
           : err instanceof Error
             ? err.message
             : 'Failed to save generated spec';
-      setErrorMsg(msg);
+      setErrorMsg(formatErrorWithGuidance(raw));
     } finally {
       setBusyMode(null);
     }
@@ -275,13 +295,13 @@ export function GenerateWizardView({
       });
       setExploreResult(res);
     } catch (err) {
-      const msg =
+      const raw =
         err instanceof APIError
           ? `${err.errorCode}: ${err.message}`
           : err instanceof Error
             ? err.message
             : 'Bounded exploration failed';
-      setErrorMsg(msg);
+      setErrorMsg(formatErrorWithGuidance(raw));
     } finally {
       setBusyMode(null);
     }
@@ -297,12 +317,112 @@ export function GenerateWizardView({
     setOutlines((prev) => prev.map((o, i) => (i === idx ? { ...o, title: nextTitle } : o)));
   };
 
+  const pausedSteps = useMemo(
+    () => (compiledResult?.stepMeta ?? []).filter((m) => m.needsManualPick),
+    [compiledResult],
+  );
+
+  const openPickElement = (stepId: string) => {
+    const existingStep = compiledResult?.spec?.steps.find((s) => s.id === stepId);
+    const prim = existingStep?.target?.primary;
+    setPickingStepId(stepId);
+    setPickError(null);
+    setPickNotice(null);
+    if (prim?.by === 'role') {
+      setPickBy('role');
+      setPickRole(prim.role || 'button');
+      setPickName(prim.name || '');
+      setPickValue('');
+    } else if (prim?.by) {
+      setPickBy(prim.by);
+      setPickValue(prim.value || '');
+    } else {
+      setPickBy('testid');
+      setPickValue('');
+    }
+  };
+
+  const applyManualPick = (stepId: string) => {
+    if (!compiledResult?.spec) return;
+    setPickError(null);
+    const trimmedVal = pickValue.trim();
+    const trimmedRole = pickRole.trim();
+    const trimmedName = pickName.trim();
+
+    if (pickBy === 'role') {
+      if (!trimmedRole || !trimmedName) {
+        setPickError(formatErrorWithGuidance('ASY-VAL-001: Accessible role and name are required.'));
+        return;
+      }
+      if (EPHEMERAL_REF_RE.test(trimmedName) || EPHEMERAL_REF_RE.test(trimmedRole)) {
+        setPickError(
+          formatErrorWithGuidance('ASY-GEN-EPHEMERAL: Ephemeral @eN snapshot references cannot be saved.'),
+        );
+        return;
+      }
+    } else {
+      if (!trimmedVal) {
+        setPickError(formatErrorWithGuidance('ASY-VAL-001: Locator selector value is required.'));
+        return;
+      }
+      if (EPHEMERAL_REF_RE.test(trimmedVal)) {
+        setPickError(
+          formatErrorWithGuidance('ASY-GEN-EPHEMERAL: Ephemeral @eN snapshot references cannot be saved.'),
+        );
+        return;
+      }
+    }
+
+    const nextLocator: Locator =
+      pickBy === 'role'
+        ? { by: 'role', role: trimmedRole, name: trimmedName, exact: true }
+        : { by: pickBy, value: trimmedVal };
+
+    const nextSteps = compiledResult.spec.steps.map((st) =>
+      st.id === stepId
+        ? {
+            ...st,
+            target: {
+              primary: nextLocator,
+              fallbacks: st.target?.fallbacks ?? [],
+            },
+          }
+        : st,
+    );
+    const nextSpec: TestSpec = {
+      ...compiledResult.spec,
+      steps: nextSteps,
+    };
+    const nextMeta = (compiledResult.stepMeta ?? []).map((m) =>
+      m.stepId === stepId
+        ? {
+            ...m,
+            source: 'manual-pick',
+            confidence: 1.0,
+            needsManualPick: false,
+            manualPickReason: undefined,
+            warning: undefined,
+          }
+        : m,
+    );
+    const anyStillPaused = nextMeta.some((m) => m.needsManualPick);
+    setCompiledResult({
+      ...compiledResult,
+      spec: nextSpec,
+      specJson: JSON.stringify(nextSpec, null, 2),
+      stepMeta: nextMeta,
+      compilerSource: anyStillPaused ? compiledResult.compilerSource : 'manual-pick',
+    });
+    setPickingStepId(null);
+    setPickNotice(`Bound durable locator ${formatLocator(nextLocator)} to ${stepId}.`);
+  };
+
   return (
     <div className="generate-grid" aria-label="AC-to-Test Generator Wizard (SCR-02)">
       <section className="pane">
         <div className="pane-header">
           <h2 className="pane-title">AC-to-Test Generator Wizard (SCR-02)</h2>
-          <div className="segmented" role="tablist" aria-label="Generator input source">
+          <div className="segmented" role="group" aria-label="Generator input source">
             <button
               type="button"
               aria-pressed={sourceMode === 'ac_text'}
@@ -655,21 +775,163 @@ export function GenerateWizardView({
               </div>
 
               {compiledResult.warnings && compiledResult.warnings.length > 0 && (
-                <div className="notice-bar">
+                <div className="notice-bar" role="status" aria-live="polite">
                   <span>{compiledResult.warnings.join(' | ')}</span>
+                </div>
+              )}
+
+              {pickNotice && (
+                <div className="notice-bar success" role="status" aria-live="polite">
+                  <span>{pickNotice}</span>
+                </div>
+              )}
+
+              {pausedSteps.length > 0 && (
+                <div className="takeover-panel" role="alert" data-testid="pick-element-takeover">
+                  <div className="takeover-head">
+                    <h3>Pick Element Pause-and-Takeover Required (SRS-003)</h3>
+                    <span className="status-label bug">{pausedSteps.length} paused step(s)</span>
+                  </div>
+                  <p className="takeover-copy">
+                    ROLE-02 exhausted 3 compilation attempts on the step(s) below. Pick or bind a durable locator
+                    (testid, role, label, placeholder, css, or text) to resume safely without @eN refs.
+                  </p>
+                  <div className="step-list">
+                    {pausedSteps.map((pm) => (
+                      <div key={pm.stepId} className="step-row">
+                        <div className="takeover-step-head">
+                          <span className="mono">
+                            <strong>{pm.stepId}</strong> · {pm.attempts ?? 3}/3 attempts
+                          </span>
+                          <div style={{ display: 'flex', gap: 8 }}>
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              onClick={() => openPickElement(pm.stepId)}
+                            >
+                              Pick Element ({pm.stepId})
+                            </button>
+                            {onStartViewportPick && (
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() =>
+                                  onStartViewportPick(
+                                    savePath.trim() ||
+                                      compiledResult.suggestedPath ||
+                                      'tests/generated-ac.assay.json',
+                                    compiledResult.spec!,
+                                    pm.stepId,
+                                  )
+                                }
+                              >
+                                Pick in Live Viewport
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <div className="step-meta">{pm.manualPickReason || pm.warning}</div>
+
+                        {pickingStepId === pm.stepId && (
+                          <div className="takeover-form" aria-label={`Pick Element form for ${pm.stepId}`}>
+                            {pickError && (
+                              <div className="notice-bar error" role="alert">
+                                <span>{pickError}</span>
+                              </div>
+                            )}
+                            <div className="picker-grid">
+                              <label className="field">
+                                <span>Locator Strategy</span>
+                                <select
+                                  className="select-compact"
+                                  aria-label={`Locator Strategy for ${pm.stepId}`}
+                                  value={pickBy}
+                                  onChange={(e) => setPickBy(e.target.value as LocatorStrategy)}
+                                >
+                                  <option value="testid">testid</option>
+                                  <option value="role">role + accessible name</option>
+                                  <option value="label">label</option>
+                                  <option value="placeholder">placeholder</option>
+                                  <option value="css">css</option>
+                                  <option value="text">text</option>
+                                </select>
+                              </label>
+                              {pickBy === 'role' ? (
+                                <>
+                                  <label className="field">
+                                    <span>Accessible Role</span>
+                                    <input
+                                      type="text"
+                                      className="input-compact mono"
+                                      aria-label="Picked Accessible Role"
+                                      value={pickRole}
+                                      onChange={(e) => setPickRole(e.target.value)}
+                                      placeholder="button"
+                                    />
+                                  </label>
+                                  <label className="field">
+                                    <span>Accessible Name</span>
+                                    <input
+                                      type="text"
+                                      className="input-compact"
+                                      aria-label="Picked Accessible Name"
+                                      value={pickName}
+                                      onChange={(e) => setPickName(e.target.value)}
+                                      placeholder="Save"
+                                    />
+                                  </label>
+                                </>
+                              ) : (
+                                <label className="field">
+                                  <span>Durable Selector Value</span>
+                                  <input
+                                    type="text"
+                                    className="input-compact mono"
+                                    aria-label="Picked Locator Value"
+                                    value={pickValue}
+                                    onChange={(e) => setPickValue(e.target.value)}
+                                    placeholder="save-changes-btn"
+                                  />
+                                </label>
+                              )}
+                            </div>
+                            <div className="generate-actions" style={{ marginTop: 8 }}>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                onClick={() => applyManualPick(pm.stepId)}
+                              >
+                                Apply Locator &amp; Resume
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                onClick={() => {
+                                  setPickingStepId(null);
+                                  setPickError(null);
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
               {previewMode === 'plain' ? (
                 <div className="locator-table-wrap">
-                  <table className="locator-table">
+                  <table className="locator-table" aria-label="Compiled locator chain">
                     <thead>
                       <tr>
-                        <th>Step</th>
-                        <th>Intent</th>
-                        <th>Action</th>
-                        <th>Primary Locator</th>
-                        <th>Fallbacks</th>
+                        <th scope="col">Step</th>
+                        <th scope="col">Intent</th>
+                        <th scope="col">Action</th>
+                        <th scope="col">Primary Locator</th>
+                        <th scope="col">Fallbacks</th>
                       </tr>
                     </thead>
                     <tbody>

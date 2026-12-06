@@ -1,6 +1,9 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import axe from 'axe-core';
 import { describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { STARTER_SPEC } from '../lib/defaults';
+import { ASY_ERROR_CATALOG, CANONICAL_ASY_CODES, extractErrorCode, lookupErrorCode } from '../lib/errorCatalog';
 import { validateSpec } from '../lib/validateSpec';
 import { StudioWSClient } from '../lib/wsClient';
 import { WorkspaceView } from '../components/WorkspaceView';
@@ -652,5 +655,597 @@ describe('CoverageDashboardView (SCR-05)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Review Heal Queue' }));
     expect(onOpenApprovals).toHaveBeenCalled();
+  });
+});
+
+function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  return [
+    Number.parseInt(full.slice(0, 2), 16),
+    Number.parseInt(full.slice(2, 4), 16),
+    Number.parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  const toLin = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+}
+
+function contrastRatio(fgHex: string, bgHex: string): number {
+  const l1 = relativeLuminance(hexToRgb(fgHex));
+  const l2 = relativeLuminance(hexToRgb(bgHex));
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+async function runAxeAudit(container: HTMLElement) {
+  return axe.run(container, {
+    runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] },
+    rules: {
+      'color-contrast': { enabled: false },
+    },
+  });
+}
+
+describe('Canonical ASY-* Error Catalog & SCR-03 Diagnostics (PRD §5)', () => {
+  it('maps 100% of canonical ASY-* codes to plain-English explanations and next actions', () => {
+    expect(CANONICAL_ASY_CODES.length).toBeGreaterThanOrEqual(41);
+    for (const code of CANONICAL_ASY_CODES) {
+      const entry = ASY_ERROR_CATALOG[code];
+      expect(entry.code).toBe(code);
+      expect(entry.title.trim().length).toBeGreaterThan(5);
+      expect(entry.explanation.trim().length).toBeGreaterThan(15);
+      expect(entry.nextAction.trim().length).toBeGreaterThan(10);
+      expect(lookupErrorCode(`Failure [${code}]`)).toEqual(entry);
+    }
+    expect(extractErrorCode('upstream ws failed ASY-STUDIO-UPSTREAM')).toBe('ASY-STUDIO-UPSTREAM');
+    expect(lookupErrorCode('plain text without code')).toBeNull();
+  });
+
+  it('renders plain-English error diagnostics card in SCR-03 for failing runs', () => {
+    const timedOutRun: RunRecord = {
+      runId: 'run_timeout_1',
+      testId: 'tst_checkout',
+      specFile: 'tests/checkout.assay.json',
+      recordedAtUtc: '2026-12-06T12:00:00Z',
+      result: {
+        runId: 'run_timeout_1',
+        testId: 'tst_checkout',
+        finalState: 'FAIL_RECORD',
+        passed: false,
+        llmCalls: 0,
+        llmCostUsd: 0,
+        stepsPassed: 1,
+        stepsTotal: 2,
+        durationMs: 15020,
+        errorCode: 'ASY-DRV-TIMEOUT',
+        error: 'ASY-DRV-TIMEOUT: timed out waiting for button "Pay now"',
+        steps: [
+          {
+            stepId: 'step_2',
+            order: 2,
+            intent: 'Click Pay now',
+            action: 'click',
+            state: 'FAIL',
+            passed: false,
+            errorCode: 'ASY-RUN-LOCATOR',
+            error: 'Locator did not match within timeout',
+            durationMs: 15000,
+          },
+        ],
+      },
+    };
+
+    render(
+      <EvidenceTriageView
+        runs={[timedOutRun]}
+        selectedRun={timedOutRun}
+        onSelectRun={() => undefined}
+        approvals={[]}
+        onOpenHealDiff={() => undefined}
+      />,
+    );
+
+    const card = screen.getByTestId('error-diagnostics-card');
+    expect(card).toHaveTextContent('ASY-DRV-TIMEOUT');
+    expect(card).toHaveTextContent(ASY_ERROR_CATALOG['ASY-DRV-TIMEOUT'].title);
+    expect(card).toHaveTextContent(ASY_ERROR_CATALOG['ASY-DRV-TIMEOUT'].nextAction);
+    expect(card).toHaveTextContent('ASY-RUN-LOCATOR');
+  });
+});
+
+describe('WebSocket Reconnect State Preservation (SRS-001) & Cross-Origin Iframe Guidance (PRD §11.2)', () => {
+  it('auto-reconnects StudioWSClient on unexpected close and stops on manual close', async () => {
+    vi.useFakeTimers();
+    const tickets: string[] = [];
+    const statuses: string[] = [];
+    const sockets: Array<{
+      readyState: number;
+      send: (d: string) => void;
+      close: () => void;
+      onopen?: () => void;
+      onclose?: () => void;
+      onmessage?: (ev: { data: string }) => void;
+    }> = [];
+
+    let ticketSeq = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        ticketSeq += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ ticket: `t${ticketSeq}`, wsUrl: `ws://127.0.0.1:4900/ws/studio/stream?ticket=t${ticketSeq}` }),
+        };
+      }),
+    );
+
+    const iframeNotices: string[] = [];
+    const client = new StudioWSClient({
+      reconnectBaseDelayMs: 50,
+      maxReconnectAttempts: 3,
+      onStatus: (s) => statuses.push(s),
+      onIframeNotice: (d) => iframeNotices.push(d),
+    });
+
+    await client.connect((url) => {
+      tickets.push(url);
+      const sock = {
+        readyState: 1,
+        send: vi.fn(),
+        close: () => undefined,
+      };
+      sockets.push(sock);
+      return sock as unknown as WebSocket;
+    });
+
+    sockets[0].onopen?.();
+    expect(statuses).toContain('connected');
+
+    // Unexpected disconnect triggers bounded reconnect with fresh ticket.
+    sockets[0].onclose?.();
+    expect(statuses).toContain('reconnecting');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60);
+    });
+    expect(tickets).toHaveLength(2);
+    expect(tickets[1]).toContain('ticket=t2');
+
+    sockets[1].onopen?.();
+    expect(client.currentReconnectAttempt).toBe(0);
+
+    // Cross-origin iframe notice detected cleanly.
+    client.handleRawMessage(JSON.stringify({ type: 'iframe_notice', detail: 'Stripe PaymentElement frame isolated' }));
+    expect(iframeNotices).toEqual(['Stripe PaymentElement frame isolated']);
+
+    // Manual close suppresses further reconnects.
+    client.close();
+    expect(statuses[statuses.length - 1]).toBe('disconnected');
+
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves recorded IntentStep[] cards across unexpected WS disconnect and reconnect in App', async () => {
+    const sockets: Array<{
+      readyState: number;
+      send: (d: string) => void;
+      close: () => void;
+      onopen?: () => void;
+      onclose?: () => void;
+      onmessage?: (ev: { data: string }) => void;
+    }> = [];
+
+    let ticketSeq = 0;
+    let recordingSyncCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/v1/auth/ws-ticket') {
+          ticketSeq += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ ticket: `r${ticketSeq}`, wsUrl: `ws://127.0.0.1:4900/ws?t=${ticketSeq}` }),
+          };
+        }
+        if (url === '/api/v1/recorder/steps') {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                recording: true,
+                steps: [
+                  {
+                    id: 'rec_1',
+                    order: 2,
+                    intent: 'Click Apply Promo button',
+                    driverTarget: 'web',
+                    action: 'click',
+                    target: { primary: { by: 'testid', value: 'apply-promo' } },
+                  },
+                ],
+              }),
+          };
+        }
+        if (url === '/api/v1/recorder/recording') {
+          recordingSyncCalls += 1;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ recording: true }) };
+        }
+        if (url === '/api/v1/specs') {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ specs: ['tests/smoke.assay.json'] }) };
+        }
+        if (url.startsWith('/api/v1/specs?')) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ path: 'tests/smoke.assay.json', content: JSON.stringify(STARTER_SPEC) }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, runs: [], approvals: [] }) };
+      }),
+    );
+
+    render(
+      <App
+        wsFactory={() => {
+          const sock = { readyState: 1, send: vi.fn(), close: vi.fn() };
+          sockets.push(sock);
+          return sock as unknown as WebSocket;
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Connect Stream' }));
+    await waitFor(() => expect(sockets).toHaveLength(1));
+
+    act(() => {
+      sockets[0].onopen?.();
+      sockets[0].onmessage?.({
+        data: JSON.stringify({
+          type: 'recorded_step',
+          step: {
+            id: 'rec_1',
+            order: 2,
+            intent: 'Click Apply Promo button',
+            driverTarget: 'web',
+            action: 'click',
+            target: { primary: { by: 'testid', value: 'apply-promo' } },
+          },
+        }),
+      });
+    });
+
+    await screen.findByDisplayValue('Click Apply Promo button');
+
+    // Simulate drop & wait for automatic reconnect (default 500ms backoff).
+    act(() => {
+      sockets[0].onclose?.();
+    });
+    expect(screen.getByTestId('ws-reconnect-banner')).toHaveTextContent('preserved');
+    expect(screen.getByDisplayValue('Click Apply Promo button')).toBeInTheDocument();
+
+    await waitFor(() => expect(sockets).toHaveLength(2), { timeout: 2500 });
+    act(() => {
+      sockets[1].onopen?.();
+    });
+
+    await waitFor(() => expect(recordingSyncCalls).toBeGreaterThanOrEqual(1));
+    // Recorded card is preserved and NOT duplicated across reconnect.
+    expect(screen.getAllByDisplayValue('Click Apply Promo button')).toHaveLength(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('displays Cross-Origin Iframe Guidance recipes in WorkspaceView (SCR-01)', () => {
+    render(
+      <WorkspaceView
+        specPath="tests/smoke.assay.json"
+        spec={STARTER_SPEC}
+        onChangeSpec={() => undefined}
+        onSaveSpec={async () => undefined}
+        saving={false}
+        wsStatus="connected"
+        iframeNotice="Embedded payment widget iframe cannot be inspected out-of-band"
+        recording={true}
+        acksSent={2}
+        onToggleWS={() => undefined}
+        onToggleRecord={() => undefined}
+        onViewportInput={() => undefined}
+      />,
+    );
+
+    expect(screen.getByText(/Embedded payment widget iframe/)).toBeInTheDocument();
+    const guidance = screen.getByTestId('cross-origin-iframe-guidance');
+    expect(guidance).toHaveTextContent('environment.networkMocks');
+    expect(guidance).toHaveTextContent('--auth-state');
+    expect(guidance).toHaveTextContent('visual_judge');
+  });
+});
+
+describe('Pick Element Pause-and-Takeover Recovery (SRS-003)', () => {
+  it('pauses on ROLE-02 3-attempt failure, rejects @eN refs, and binds durable locator', async () => {
+    const pausedSpec: TestSpec = {
+      ...STARTER_SPEC,
+      id: 'checkout-save',
+      steps: [
+        {
+          id: 'step_1',
+          order: 1,
+          intent: 'Open checkout',
+          driverTarget: 'web',
+          action: 'open',
+          input: { url: '{{BASE_URL}}' },
+        },
+        {
+          id: 'step_2',
+          order: 2,
+          intent: 'Click ambiguous Save icon',
+          driverTarget: 'web',
+          action: 'click',
+          target: { primary: { by: 'text', value: 'Save' } },
+        },
+      ],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            acs: [{ id: 'AC-1', text: 'Save changes' }],
+            outlines: [{ title: 'Save changes', acRefs: ['AC-1'], steps: [] }],
+            spec: pausedSpec,
+            specJson: JSON.stringify(pausedSpec, null, 2),
+            suggestedPath: 'tests/checkout-save.assay.json',
+            plannerSource: 'role-01',
+            compilerSource: 'paused-manual-pick',
+            stepMeta: [
+              {
+                stepId: 'step_2',
+                source: 'paused-manual-pick',
+                confidence: 0,
+                requiresHeaded: false,
+                attempts: 3,
+                needsManualPick: true,
+                manualPickReason: 'ROLE-02 failed after 3 attempts (ASY-GEN-EPHEMERAL). Use Pick Element to bind a durable locator.',
+              },
+            ],
+            costUsd: 0.001,
+          }),
+      })),
+    );
+
+    render(<GenerateWizardView onOpenCompiledSpec={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Draft & Compile' }));
+
+    const takeover = await screen.findByTestId('pick-element-takeover');
+    expect(takeover).toHaveTextContent('3/3 attempts');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pick Element (step_2)' }));
+    fireEvent.change(screen.getByLabelText('Locator Strategy for step_2'), { target: { value: 'testid' } });
+    const valueInput = screen.getByLabelText('Picked Locator Value');
+
+    // Ephemeral @e99 input is blocked cleanly with ASY-GEN-EPHEMERAL guidance.
+    fireEvent.change(valueInput, { target: { value: '@e99' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Locator & Resume' }));
+    expect(screen.getByText(/ASY-GEN-EPHEMERAL: Ephemeral @eN snapshot references cannot be saved/)).toBeInTheDocument();
+
+    // Durable testid succeeds and clears paused banner.
+    fireEvent.change(valueInput, { target: { value: 'save-checkout-btn' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply Locator & Resume' }));
+
+    expect(screen.queryByTestId('pick-element-takeover')).not.toBeInTheDocument();
+    expect(screen.getByText('testid=save-checkout-btn')).toBeInTheDocument();
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('WCAG 2.1 AA Accessibility Audit (NFR-011)', () => {
+  it('traps Tab/Shift+Tab focus inside HealDiffModal and closes on Escape restoring trigger focus', () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Review Diff Trigger';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const onClose = vi.fn();
+    const item: ApprovalItem = {
+      id: 'run_1:tst_1',
+      runId: 'run_1',
+      testId: 'tst_1',
+      draft: {
+        schemaVersion: 'assay.heal.draft.v1',
+        runId: 'run_1',
+        testId: 'tst_1',
+        specFile: 'tests/smoke.assay.json',
+        failingStepId: 'step_2',
+        status: 'DRAFT',
+        costUsd: 0,
+        updatedAt: '2026-12-06T12:00:00Z',
+        unifiedDiff: '- "text": "Old"\n+ "text": "New"',
+        proposal: {
+          patchType: 'LOCATOR_UPDATE',
+          requiresLeadApproval: false,
+          stepId: 'step_2',
+          jsonPatchOps: [{ op: 'replace', path: '/steps/1/target/primary/value', value: 'new-btn' }],
+          rationale: 'Updated selector',
+          citedRef: '@e2',
+        },
+      },
+    };
+
+    const { unmount } = render(
+      <HealDiffModal item={item} busy={false} onClose={onClose} onDecide={vi.fn(async () => undefined)} />,
+    );
+
+    const closeBtn = screen.getByRole('button', { name: 'Close' });
+    const approveBtn = screen.getByRole('button', { name: 'Approve & Run Dry-Run Commit' });
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Shift+Tab from first wraps to last focusable inside modal.
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(approveBtn);
+
+    // Tab from last wraps back to first focusable inside modal.
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Escape closes modal cleanly.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
+  });
+
+  it('meets WCAG 2.1 AA >= 4.5:1 color contrast across Studio semantic CSS palette pairs', () => {
+    const pairs: Array<[string, string, string]> = [
+      ['primary on surface', '#101828', '#ffffff'],
+      ['muted on surface', '#475467', '#ffffff'],
+      ['muted on subtle', '#475467', '#eef1f5'],
+      ['white on accent', '#ffffff', '#0f766e'],
+      ['pass-ink on pass-tint', '#166534', '#ecfdf3'],
+      ['warn-ink on warn-tint', '#92400e', '#fffbeb'],
+      ['fail-ink on fail-tint', '#b91c1c', '#fef2f2'],
+      ['diff add on dark', '#4ade80', '#0f172a'],
+      ['diff del on dark', '#fca5a5', '#0f172a'],
+      ['diff light on dark', '#e2e8f0', '#0f172a'],
+    ];
+    for (const [label, fg, bg] of pairs) {
+      expect(contrastRatio(fg, bg), `contrast failure for ${label}`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('passes axe-core WCAG 2.1 AA checks with zero violations across SCR-01..SCR-05', async () => {
+    // SCR-01 Workspace
+    const s1 = render(
+      <WorkspaceView
+        specPath="tests/smoke.assay.json"
+        spec={STARTER_SPEC}
+        onChangeSpec={() => undefined}
+        onSaveSpec={async () => undefined}
+        saving={false}
+        wsStatus="reconnecting"
+        reconnectAttempt={1}
+        iframeNotice="Cross-origin iframe isolated"
+        recording={true}
+        acksSent={1}
+        onToggleWS={() => undefined}
+        onToggleRecord={() => undefined}
+        onViewportInput={() => undefined}
+      />,
+    );
+    expect((await runAxeAudit(s1.container)).violations).toEqual([]);
+    s1.unmount();
+
+    // SCR-02 Generate Wizard
+    const s2 = render(<GenerateWizardView onOpenCompiledSpec={() => undefined} />);
+    expect((await runAxeAudit(s2.container)).violations).toEqual([]);
+    s2.unmount();
+
+    // SCR-03 Evidence & Triage + Error Diagnostics
+    const bugRun: RunRecord = {
+      runId: 'run_axe_1',
+      testId: 'tst_axe',
+      recordedAtUtc: '2026-12-06T12:00:00Z',
+      result: {
+        runId: 'run_axe_1',
+        testId: 'tst_axe',
+        finalState: 'FAIL_RECORD',
+        passed: false,
+        llmCalls: 0,
+        llmCostUsd: 0,
+        stepsPassed: 0,
+        stepsTotal: 1,
+        durationMs: 120,
+        errorCode: 'ASY-ASSERT-FAIL',
+      },
+    };
+    const s3 = render(
+      <EvidenceTriageView
+        runs={[bugRun]}
+        selectedRun={bugRun}
+        onSelectRun={() => undefined}
+        approvals={[]}
+        onOpenHealDiff={() => undefined}
+      />,
+    );
+    expect((await runAxeAudit(s3.container)).violations).toEqual([]);
+    s3.unmount();
+
+    // SCR-04 Heal Diff Modal
+    const s4 = render(
+      <HealDiffModal
+        item={{
+          id: 'run_axe_1:tst_axe',
+          runId: 'run_axe_1',
+          testId: 'tst_axe',
+          draft: {
+            schemaVersion: 'assay.heal.draft.v1',
+            runId: 'run_axe_1',
+            testId: 'tst_axe',
+            specFile: 'tests/smoke.assay.json',
+            failingStepId: 'step_1',
+            status: 'DRAFT',
+            costUsd: 0,
+            updatedAt: '2026-12-06T12:00:00Z',
+            unifiedDiff: '- a\n+ b',
+          },
+        }}
+        busy={false}
+        onClose={() => undefined}
+        onDecide={async () => undefined}
+      />,
+    );
+    expect((await runAxeAudit(s4.container)).violations).toEqual([]);
+    s4.unmount();
+
+    // SCR-05 Coverage Dashboard
+    const covData: CoverageResponse = {
+      generatedAtUtc: '2026-12-06T12:00:00Z',
+      env: 'local',
+      pendingApprovals: 0,
+      mapperSource: 'deterministic',
+      costUsd: 0,
+      summary: {
+        totalAcs: 1,
+        coveredPassing: 1,
+        coveredFailing: 0,
+        coveredFlakyQuarantined: 0,
+        partial: 0,
+        uncovered: 0,
+        coveragePct: 100,
+        linkedPct: 100,
+        meanFlakeScore: 0,
+        quarantinedTests: 0,
+      },
+      entries: [
+        {
+          acId: 'AC-1',
+          text: 'Smoke flow passes',
+          status: 'COVERED_PASSING',
+          lastRunStatus: 'PASS',
+          maxFlakeScore: 0,
+        },
+      ],
+    };
+    const s5 = render(
+      <CoverageDashboardView
+        initialData={covData}
+        onDraftAC={() => undefined}
+        onOpenSpec={() => undefined}
+        onOpenApprovals={() => undefined}
+      />,
+    );
+    expect((await runAxeAudit(s5.container)).violations).toEqual([]);
+    s5.unmount();
   });
 });

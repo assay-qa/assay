@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { ApprovalItem, BugFilingResult, RunRecord } from '../types/assay';
 import { APIError, evidenceArtifactURL, fetchEvidenceText, fileBugTicket } from '../lib/api';
+import { lookupErrorCode } from '../lib/errorCatalog';
 
 interface EvidenceTriageViewProps {
   runs: RunRecord[];
@@ -106,6 +107,25 @@ export function EvidenceTriageView({
   const triageOutcome = run.triage ? Object.values(run.triage)[0] : undefined;
   const linkedApproval = approvals.find((a) => a.runId === run.runId || a.id === run.approvalId);
 
+  const diagnosticEntries = (() => {
+    const rawCodes: Array<string | undefined> = [
+      run.result.errorCode,
+      run.result.error,
+      ...(run.result.steps ?? []).flatMap((s) => [s.errorCode, s.error]),
+      bugError ?? undefined,
+    ];
+    const seen = new Set<string>();
+    const entries = [];
+    for (const candidate of rawCodes) {
+      const entry = lookupErrorCode(candidate);
+      if (entry && !seen.has(entry.code)) {
+        seen.add(entry.code);
+        entries.push(entry);
+      }
+    }
+    return entries;
+  })();
+
   const handleCitationClick = (id: string) => {
     if (id.startsWith('har_req')) {
       setTab('har');
@@ -144,7 +164,9 @@ export function EvidenceTriageView({
           {(manifest?.videoPath || activeOffset?.screenshotPath || manifest?.contactSheetPath) && (
             <div className="evidence-preview">
               {manifest?.videoPath ? (
-                <video controls src={evidenceArtifactURL(run.runId, manifest.videoPath)} />
+                <video controls aria-label="Test execution failure recording" src={evidenceArtifactURL(run.runId, manifest.videoPath)}>
+                  <track kind="captions" src="data:text/vtt,WEBVTT" srcLang="en" label="No audio narration" default />
+                </video>
               ) : activeOffset?.screenshotPath ? (
                 <img
                   src={evidenceArtifactURL(run.runId, activeOffset.screenshotPath)}
@@ -165,6 +187,7 @@ export function EvidenceTriageView({
                 <button
                   key={so.stepId}
                   type="button"
+                  aria-pressed={idx === selectedStepIdx}
                   className="cite-pill tabular"
                   onClick={() => setSelectedStepIdx(idx)}
                   style={
@@ -249,7 +272,7 @@ export function EvidenceTriageView({
 
               {triageOutcome.report.category === 'PRODUCT_BUG' ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div className="notice-bar error">
+                  <div className="notice-bar error" role="alert">
                     <span>Self-Healing Blocked (PRODUCT_BUG): inspect backend logs and file defect.</span>
                   </div>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -325,6 +348,24 @@ export function EvidenceTriageView({
                 ? `Deterministic run passed in ${run.result.durationMs}ms at $0.00 LLM cost.`
                 : run.result.error || 'Run failed; invoke triage to inspect deterministic evidence citations.'}
             </p>
+          )}
+
+          {diagnosticEntries.length > 0 && (
+            <div className="error-diag-stack" data-testid="error-diagnostics-card" aria-label="Canonical Error Diagnostics">
+              {diagnosticEntries.map((diag) => (
+                <div key={diag.code} className="error-diag-card">
+                  <div className="error-diag-head">
+                    <span className="status-label bug mono">{diag.code}</span>
+                    <span className="step-meta">{diag.category}</span>
+                  </div>
+                  <div className="error-diag-title">{diag.title}</div>
+                  <p className="error-diag-body">{diag.explanation}</p>
+                  <p className="error-diag-next">
+                    <strong>Next action:</strong> {diag.nextAction}
+                  </p>
+                </div>
+              ))}
+            </div>
           )}
         </div>
       </section>

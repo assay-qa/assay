@@ -140,6 +140,16 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
+      - name: Compute build timestamp
+        id: build-meta
+        shell: bash
+        run: |
+          BUILD_DATE="${{ github.event.head_commit.timestamp }}"
+          if [ -z "${BUILD_DATE}" ]; then
+            BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          fi
+          echo "date=${BUILD_DATE}" >> "${GITHUB_OUTPUT}"
+
       - name: Build and push multi-arch assay-runner image
         uses: docker/build-push-action@v6
         with:
@@ -151,7 +161,7 @@ jobs:
           build-args: |
             VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version }}
             COMMIT=${{ github.sha }}
-            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+            BUILD_DATE=${{ steps.build-meta.outputs.date }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -166,7 +176,7 @@ jobs:
           build-args: |
             VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version }}
             COMMIT=${{ github.sha }}
-            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+            BUILD_DATE=${{ steps.build-meta.outputs.date }}
           cache-from: type=gha
 
       - name: Container smoke tests & UNV-01 license audit
@@ -179,6 +189,7 @@ jobs:
             const v = JSON.parse(process.argv[1]);
             if (!v.version || v.version === "0.1.0-dev") throw new Error("unexpected version: " + v.version);
             if (!v.commit || v.commit === "none") throw new Error("unexpected commit: " + v.commit);
+            if (!v.date || v.date === "unknown") throw new Error("unexpected date: " + v.date);
           ' "$VER_JSON"
 
           docker run --rm --entrypoint sh assay-runner:smoke -c '

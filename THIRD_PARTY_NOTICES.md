@@ -38,7 +38,7 @@ The static `assay` release binary embeds the prebuilt Authoring Studio SPA (`stu
 The `ghcr.io/assay-qa/assay-runner` container image (`Dockerfile`) is based on `node:22-bookworm-slim` (Debian Bookworm) and includes:
 
 - **Node.js** — MIT License
-- **Chromium / Playwright browser dependencies** — BSD-style / Apache-2.0 / MIT licenses (managed by `agent-browser install --with-deps`)
+- **Chromium / Playwright browser dependencies** — BSD-style / Apache-2.0 / MIT licenses (managed by `agent-browser install --with-deps` on `linux/amd64`, and Debian Bookworm's `chromium` package at `/usr/bin/chromium` via `AGENT_BROWSER_EXECUTABLE_PATH` on `linux/arm64`)
 - **`ffmpeg`** — LGPL-2.1+ / GPL-2.0+ (standard Debian Bookworm `ffmpeg` package, used for video and masked screenshot evidence capture)
 - **`xvfb` & `xauth`** — MIT / X11 License (virtual X display support)
 - **`ca-certificates`, `curl`, `git`** — Debian Bookworm system packages

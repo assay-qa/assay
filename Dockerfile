@@ -4,8 +4,9 @@
 
 ARG NODE_VERSION=22
 ARG GO_VERSION=1.27
+ARG TARGETARCH
 
-FROM node:${NODE_VERSION}-bookworm-slim AS studio-builder
+FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-bookworm-slim AS studio-builder
 WORKDIR /src/studio
 COPY studio/package.json studio/package-lock.json ./
 RUN npm ci
@@ -30,7 +31,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     -ldflags="-s -w -X github.com/assay-qa/assay/internal/version.Version=${VERSION} -X github.com/assay-qa/assay/internal/version.Commit=${COMMIT} -X github.com/assay-qa/assay/internal/version.Date=${BUILD_DATE}" \
     -o /out/assay ./cmd/assay
 
-FROM node:${NODE_VERSION}-bookworm-slim AS runtime
+FROM node:${NODE_VERSION}-bookworm-slim AS runtime-base
 
 ARG VERSION=0.1.0-dev
 ARG COMMIT=none
@@ -57,7 +58,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 RUN npm install -g agent-browser \
-    && agent-browser install --with-deps \
     && npm cache clean --force \
     && mkdir -p /usr/share/licenses/assay/upstream \
     && find /usr/local/lib/node_modules/agent-browser -maxdepth 5 -type f \
@@ -68,6 +68,18 @@ COPY --from=go-builder /out/assay /usr/local/bin/assay
 COPY LICENSE /usr/share/licenses/assay/LICENSE
 COPY NOTICE /usr/share/licenses/assay/NOTICE
 COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/assay/THIRD_PARTY_NOTICES.md
+
+FROM runtime-base AS runtime-amd64
+RUN agent-browser install --with-deps
+
+FROM runtime-base AS runtime-arm64
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && test -x /usr/bin/chromium
+ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
+
+FROM runtime-${TARGETARCH} AS runtime
 
 RUN useradd --create-home --shell /bin/bash assay \
     && mkdir -p /workspace /ms-playwright /home/assay/.cache \

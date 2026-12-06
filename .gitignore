@@ -28,6 +28,7 @@ go.work.sum
 
 # Assay build, runtime artifacts & Studio UI
 bin/
+dist/
 coverage.out
 .assay/
 studio/node_modules/

@@ -47,10 +47,11 @@ type Dependencies struct {
 	EvalRouter     *model.RoleRouter
 	CoverageRouter  *model.RoleRouter
 	CoverageSync    coverage.SyncFunc
-	CoveragePush    func(ctx context.Context, matrix coverage.Matrix, provider string) integrations.CoveragePushReport
-	BugHTTPClient   *http.Client
-	SlackHTTPClient *http.Client
-	SnapshotSource  generate.SnapshotSource
+	CoveragePush        func(ctx context.Context, matrix coverage.Matrix, provider string) integrations.CoveragePushReport
+	BugHTTPClient       *http.Client
+	SlackHTTPClient     *http.Client
+	TelemetryHTTPClient *http.Client
+	SnapshotSource      generate.SnapshotSource
 }
 
 // Execute runs the assay CLI with args and returns a canonical exit code (0..3).

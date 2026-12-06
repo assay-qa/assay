@@ -21,8 +21,10 @@ import (
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
+	"github.com/assay-qa/assay/internal/telemetry"
 	"github.com/assay-qa/assay/internal/triage"
 	"github.com/assay-qa/assay/internal/verifier"
+	"github.com/assay-qa/assay/internal/version"
 )
 
 // SafeParallelCap is the recommended concurrency ceiling for 4-vCPU / 8 GB CI runners (UNV-02).
@@ -46,6 +48,7 @@ type RunConfig struct {
 	DesktopBinary  string
 	StopAtStep     string
 	VerifierRouter *model.RoleRouter
+	Tracer         *telemetry.Tracer
 }
 
 // RunReport aggregates deterministic execution results across one or more specs.
@@ -100,6 +103,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	slackWebhook := fs.String("slack-webhook", "", "Optional Slack Incoming Webhook URL for deduplicated failure/quarantine/approval alerts")
 	slackDedupeStore := fs.String("slack-dedupe-store", "", "Slack alert deduplication cache path (defaults to .assay/slack-dedupe.json)")
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
+	otelEndpoint := fs.String("otel-endpoint", "", "Optional OpenTelemetry OTLP/HTTP trace collector URL (also reads OTEL_EXPORTER_OTLP_ENDPOINT)")
+	traceOut := fs.String("trace-out", "", "Optional path to write OpenTelemetry spans as local JSONL")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -116,7 +121,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 
 	patterns := fs.Args()
 	if len(patterns) == 0 {
-		fmt.Fprintln(stderr, "Usage: assay run [--env <name>] [--base-url <url>] [--allowed-domains <domains>] [--action-policy <preset-or-path>] [--headed] [--timeout <ms>] [--session <id>] [--step <n|id>] [--retries <N>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--pr-summary <path>] [--ac-file <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--json] <spec-or-glob...>")
+		fmt.Fprintln(stderr, "Usage: assay run [--env <name>] [--base-url <url>] [--allowed-domains <domains>] [--action-policy <preset-or-path>] [--headed] [--timeout <ms>] [--session <id>] [--step <n|id>] [--retries <N>] [--skip-soft] [--strict-soft] [--evidence-dir <dir>] [--parallel <N>] [--junit <path>] [--sarif <path>] [--pr-summary <path>] [--ac-file <path>] [--flake-store <path>] [--allow-quarantined-pass] [--triage] [--heal-draft] [--config <path>] [--otel-endpoint <url>] [--trace-out <path>] [--json] <spec-or-glob...>")
 		return ExitConfigOrInfra
 	}
 
@@ -271,6 +276,24 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		stepTimeout = 25 * time.Second
 	}
 
+	tracer, tErr := telemetry.NewTracer(telemetry.Options{
+		ServiceName:    "assay",
+		ServiceVersion: version.Version,
+		OTLPEndpoint:   *otelEndpoint,
+		TraceOutPath:   *traceOut,
+		ReadEnv:        true,
+		HTTPClient:     deps.TelemetryHTTPClient,
+	})
+	if tErr != nil {
+		fmt.Fprintf(stderr, "run: configure telemetry: %v\n", tErr)
+		return ExitConfigOrInfra
+	}
+	defer func() {
+		if sErr := tracer.Shutdown(context.Background()); sErr != nil {
+			fmt.Fprintf(stderr, "warning: telemetry export failed: %v\n", sErr)
+		}
+	}()
+
 	var sharedRouter *model.RoleRouter
 	if strings.TrimSpace(*configPath) != "" && (deps.VerifierRouter == nil || deps.TriageRouter == nil || deps.HealRouter == nil) {
 		built, bErr := buildRouterFromConfigPath(*configPath)
@@ -279,10 +302,17 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			return ExitConfigOrInfra
 		}
 		sharedRouter = built
+		if tracer.Enabled() {
+			sharedRouter.SetTracer(tracer)
+		}
 	}
 	verifierRouter := deps.VerifierRouter
 	if verifierRouter == nil {
 		verifierRouter = sharedRouter
+	} else if tracer.Enabled() {
+		prevTracer := verifierRouter.Tracer()
+		verifierRouter.SetTracer(tracer)
+		defer verifierRouter.SetTracer(prevTracer)
 	}
 
 	runStamp := started.UnixNano()
@@ -322,6 +352,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				DesktopBinary:  desktopBin,
 				StopAtStep:     trimmedStep,
 				VerifierRouter: verifierRouter,
+				Tracer:         tracer,
 			}
 			r, rErr := factory(cfg)
 			if rErr != nil {
@@ -501,12 +532,20 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		triageRouter := deps.TriageRouter
 		if triageRouter == nil {
 			triageRouter = sharedRouter
+		} else if tracer.Enabled() {
+			prevTriageTracer := triageRouter.Tracer()
+			triageRouter.SetTracer(tracer)
+			defer triageRouter.SetTracer(prevTriageTracer)
 		}
 		triager = triage.NewTriager(triageRouter)
 		if *healDraft {
 			healRouter := deps.HealRouter
 			if healRouter == nil {
 				healRouter = sharedRouter
+			} else if tracer.Enabled() {
+				prevHealTracer := healRouter.Tracer()
+				healRouter.SetTracer(tracer)
+				defer healRouter.SetTracer(prevHealTracer)
 			}
 			healer = heal.NewHealer(healRouter)
 		}
@@ -543,7 +582,23 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 					ErrorMessage: res.Error,
 				}
 			}
-			outcome, tErr := triager.Triage(context.Background(), tReq)
+			triageCtx, triageSpan := tracer.StartSpan(context.Background(), "assay.triage", map[string]any{
+				telemetry.AttrRunID:  res.RunID,
+				telemetry.AttrTestID: res.TestID,
+			})
+			outcome, tErr := triager.Triage(triageCtx, tReq)
+			if triageSpan != nil {
+				triageSpan.SetAttributes(map[string]any{
+					telemetry.AttrAIInvoked: outcome.TokensIn > 0 || outcome.TokensOut > 0,
+					telemetry.AttrCostUSD:   outcome.CostUSD,
+				})
+				if tErr != nil {
+					triageSpan.SetStatus(telemetry.StatusError, tErr.Error())
+				} else {
+					triageSpan.SetStatus(telemetry.StatusOK, "")
+				}
+				triageSpan.End()
+			}
 			if tErr != nil {
 				continue
 			}
@@ -574,7 +629,24 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 					if bundleDir == "" {
 						propReq.BundleContext = tReq.Context
 					}
-					propOut, hErr := healer.Propose(context.Background(), propReq)
+					healCtx, healSpan := tracer.StartSpan(context.Background(), "assay.heal", map[string]any{
+						telemetry.AttrRunID:  res.RunID,
+						telemetry.AttrTestID: res.TestID,
+						telemetry.AttrStepID: failStepID,
+					})
+					propOut, hErr := healer.Propose(healCtx, propReq)
+					if healSpan != nil {
+						healSpan.SetAttributes(map[string]any{
+							telemetry.AttrAIInvoked: propOut.TokensIn > 0 || propOut.TokensOut > 0,
+							telemetry.AttrCostUSD:   propOut.CostUSD,
+						})
+						if hErr != nil {
+							healSpan.SetStatus(telemetry.StatusError, hErr.Error())
+						} else {
+							healSpan.SetStatus(telemetry.StatusOK, "")
+						}
+						healSpan.End()
+					}
 					draft := heal.HealDraft{
 						SchemaVersion: heal.SchemaVersionDraftV1,
 						RunID:         res.RunID,
@@ -878,6 +950,7 @@ func defaultRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 		EvidenceDir:    cfg.EvidenceDir,
 		DefaultTimeout: cfg.Timeout,
 		StopAtStep:     cfg.StopAtStep,
+		Tracer:         cfg.Tracer,
 	})
 	return r, nil
 }

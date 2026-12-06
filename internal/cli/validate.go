@@ -1,10 +1,15 @@
 package cli
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/spec"
 )
 
@@ -42,6 +47,40 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	}
 
 	for _, path := range files {
+		if isModelConfigFile(path) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				report.AllValid = false
+				report.Results = append(report.Results, ValidateFileResult{
+					File:   path,
+					Valid:  false,
+					Code:   "ASY-SCHEMA-001",
+					Errors: []spec.ValidationError{{Path: "/", Message: err.Error()}},
+				})
+				continue
+			}
+			_, cerrs := model.ValidateConfigBytes(data)
+			if len(cerrs) > 0 {
+				report.AllValid = false
+				specErrs := make([]spec.ValidationError, len(cerrs))
+				for i, ce := range cerrs {
+					specErrs[i] = spec.ValidationError{Path: ce.Path, Message: ce.Message}
+				}
+				report.Results = append(report.Results, ValidateFileResult{
+					File:   path,
+					Valid:  false,
+					Code:   "ASY-SCHEMA-001",
+					Errors: specErrs,
+				})
+				continue
+			}
+			report.Results = append(report.Results, ValidateFileResult{
+				File:  path,
+				Valid: true,
+			})
+			continue
+		}
+
 		s, err := spec.LoadFile(path)
 		if err != nil {
 			report.AllValid = false
@@ -76,7 +115,11 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	} else {
 		for _, r := range report.Results {
 			if r.Valid {
-				fmt.Fprintf(stdout, "PASS  %s (assay.test.v1)\n", r.File)
+				schemaLabel := "assay.test.v1"
+				if isModelConfigFile(r.File) {
+					schemaLabel = model.ConfigSchemaVersionV1
+				}
+				fmt.Fprintf(stdout, "PASS  %s (%s)\n", r.File, schemaLabel)
 				continue
 			}
 			fmt.Fprintf(stderr, "FAIL  %s [%s]\n", r.File, r.Code)
@@ -90,4 +133,21 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return ExitConfigOrInfra
 	}
 	return ExitOK
+}
+
+func isModelConfigFile(path string) bool {
+	if strings.EqualFold(filepath.Base(path), "assay.config.json") {
+		return true
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var hdr struct {
+		SchemaVersion string `json:"schemaVersion"`
+	}
+	if err := json.Unmarshal(data, &hdr); err != nil {
+		return false
+	}
+	return hdr.SchemaVersion == model.ConfigSchemaVersionV1
 }

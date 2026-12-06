@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://assay-qa.dev/schemas/assay.config.v1.json",
+  "title": "Assay Model Routing Configuration (assay.config.v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["providers", "roles"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "assay.config.v1"
+    },
+    "providers": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "model"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "ollama",
+              "openai",
+              "openai-compat",
+              "vllm",
+              "lmstudio",
+              "vercel-ai-gateway",
+              "gemini",
+              "vertex",
+              "anthropic"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "baseUrl": {
+            "type": "string"
+          },
+          "apiKeyEnv": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["native", "openai-compat"]
+          },
+          "project": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "useProjectPath": {
+            "type": "boolean"
+          },
+          "useJsonSchema": {
+            "type": "boolean"
+          },
+          "think": {
+            "type": "boolean"
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "pricing": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "inputPer1m": { "type": "number", "minimum": 0 },
+              "outputPer1m": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ROLE-01": { "$ref": "#/$defs/roleRoute" },
+        "ROLE-02": { "$ref": "#/$defs/roleRoute" },
+        "ROLE-03": { "$ref": "#/$defs/roleRoute" },
+        "ROLE-04": { "$ref": "#/$defs/roleRoute" },
+        "ROLE-05": { "$ref": "#/$defs/roleRoute" },
+        "ROLE-06": { "$ref": "#/$defs/roleRoute" },
+        "ROLE-07": { "$ref": "#/$defs/roleRoute" }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxUsdPerRun": { "type": "number", "minimum": 0 },
+        "maxTriagePerRun": { "type": "integer", "minimum": 0 },
+        "maxTokensPerCall": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "$defs": {
+    "roleRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["primary"],
+      "properties": {
+        "primary": { "type": "string", "minLength": 1 },
+        "fallbacks": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

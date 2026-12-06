@@ -4,10 +4,42 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
+
+// ConfigSchemaVersionV1 is the canonical schemaVersion for assay.config.json files.
+const ConfigSchemaVersionV1 = "assay.config.v1"
+
+// ConfigValidationError represents one ASY-SCHEMA-001 diagnostic pointing to an exact JSON pointer path.
+type ConfigValidationError struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
+}
+
+func (e ConfigValidationError) Error() string {
+	return fmt.Sprintf("%s: %s", e.Path, e.Message)
+}
+
+// ConfigSchemaError aggregates ASY-SCHEMA-001 schema validation diagnostics for assay.config.json.
+type ConfigSchemaError struct {
+	Code   string                  `json:"code"`
+	Errors []ConfigValidationError `json:"errors"`
+}
+
+func (e *ConfigSchemaError) Error() string {
+	if len(e.Errors) == 0 {
+		return e.Code + ": invalid assay.config.json"
+	}
+	parts := make([]string, len(e.Errors))
+	for i, ve := range e.Errors {
+		parts[i] = ve.Error()
+	}
+	return fmt.Sprintf("%s: %s", e.Code, strings.Join(parts, "; "))
+}
 
 // Config represents `assay.config.json` model routing and cost budget settings (TSD-MOD-05).
 type Config struct {
@@ -59,24 +91,337 @@ func applyBudgetDefaults(b BudgetConfig) BudgetConfig {
 	return b
 }
 
-// LoadConfig reads and parses `assay.config.json` from disk.
+// LoadConfig reads, schema-validates (ASY-SCHEMA-001), and parses `assay.config.json` from disk.
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read model config %s: %w", path, err)
 	}
-	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return nil, fmt.Errorf("parse model config %s: %w", path, err)
+	cfg, errs := ValidateConfigBytes(data)
+	if len(errs) > 0 {
+		return nil, &ConfigSchemaError{
+			Code:   "ASY-SCHEMA-001",
+			Errors: errs,
+		}
 	}
 	cfg.Budget = applyBudgetDefaults(cfg.Budget)
+	return cfg, nil
+}
+
+// ValidateConfigBytes parses and validates raw assay.config.json bytes (including unknown property checks)
+// and returns structured ASY-SCHEMA-001 field-path diagnostics.
+func ValidateConfigBytes(data []byte) (*Config, []ConfigValidationError) {
+	var rawRoot map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawRoot); err != nil {
+		return nil, []ConfigValidationError{{Path: "/", Message: fmt.Sprintf("invalid JSON: %v", err)}}
+	}
+	if rawRoot == nil {
+		return nil, []ConfigValidationError{{Path: "/", Message: "config must be a JSON object"}}
+	}
+
+	var errs []ConfigValidationError
+	allowedRoot := map[string]bool{
+		"schemaVersion": true,
+		"providers":     true,
+		"roles":         true,
+		"budget":        true,
+	}
+	for _, k := range sortedRawKeys(rawRoot) {
+		if !allowedRoot[k] {
+			errs = append(errs, ConfigValidationError{
+				Path:    "/" + k,
+				Message: fmt.Sprintf("unknown field %q", k),
+			})
+		}
+	}
+
+	if rawProviders, ok := rawRoot["providers"]; ok {
+		var provMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawProviders, &provMap); err != nil {
+			errs = append(errs, ConfigValidationError{Path: "/providers", Message: "providers must be a JSON object"})
+		} else {
+			allowedProv := map[string]bool{
+				"type":           true,
+				"model":          true,
+				"baseUrl":        true,
+				"apiKeyEnv":      true,
+				"mode":           true,
+				"project":        true,
+				"location":       true,
+				"useProjectPath": true,
+				"useJsonSchema":  true,
+				"think":          true,
+				"timeoutMs":      true,
+				"pricing":        true,
+			}
+			for _, name := range sortedRawKeys(provMap) {
+				var pObj map[string]json.RawMessage
+				if err := json.Unmarshal(provMap[name], &pObj); err != nil || pObj == nil {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/providers/" + name,
+						Message: "provider entry must be a JSON object",
+					})
+					continue
+				}
+				for _, pk := range sortedRawKeys(pObj) {
+					if !allowedProv[pk] {
+						errs = append(errs, ConfigValidationError{
+							Path:    "/providers/" + name + "/" + pk,
+							Message: fmt.Sprintf("unknown provider field %q", pk),
+						})
+					}
+				}
+				if rawPricing, hasPricing := pObj["pricing"]; hasPricing {
+					var prObj map[string]json.RawMessage
+					if err := json.Unmarshal(rawPricing, &prObj); err != nil || prObj == nil {
+						errs = append(errs, ConfigValidationError{
+							Path:    "/providers/" + name + "/pricing",
+							Message: "pricing must be a JSON object",
+						})
+					} else {
+						for _, prk := range sortedRawKeys(prObj) {
+							if prk != "inputPer1m" && prk != "outputPer1m" {
+								errs = append(errs, ConfigValidationError{
+									Path:    "/providers/" + name + "/pricing/" + prk,
+									Message: fmt.Sprintf("unknown pricing field %q", prk),
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if rawRoles, ok := rawRoot["roles"]; ok {
+		var roleMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawRoles, &roleMap); err != nil {
+			errs = append(errs, ConfigValidationError{Path: "/roles", Message: "roles must be a JSON object"})
+		} else {
+			for _, rKey := range sortedRawKeys(roleMap) {
+				var rObj map[string]json.RawMessage
+				if err := json.Unmarshal(roleMap[rKey], &rObj); err != nil || rObj == nil {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/roles/" + rKey,
+						Message: "role route must be a JSON object",
+					})
+					continue
+				}
+				for _, rk := range sortedRawKeys(rObj) {
+					if rk != "primary" && rk != "fallbacks" {
+						errs = append(errs, ConfigValidationError{
+							Path:    "/roles/" + rKey + "/" + rk,
+							Message: fmt.Sprintf("unknown role field %q", rk),
+						})
+					}
+				}
+			}
+		}
+	}
+
+	if rawBudget, ok := rawRoot["budget"]; ok {
+		var bObj map[string]json.RawMessage
+		if err := json.Unmarshal(rawBudget, &bObj); err != nil || bObj == nil {
+			errs = append(errs, ConfigValidationError{Path: "/budget", Message: "budget must be a JSON object"})
+		} else {
+			for _, bk := range sortedRawKeys(bObj) {
+				if bk != "maxUsdPerRun" && bk != "maxTriagePerRun" && bk != "maxTokensPerCall" {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/budget/" + bk,
+						Message: fmt.Sprintf("unknown budget field %q", bk),
+					})
+				}
+			}
+		}
+	}
+
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		errs = append(errs, ConfigValidationError{Path: "/", Message: fmt.Sprintf("invalid config field types: %v", err)})
+		return nil, errs
+	}
+
+	errs = append(errs, ValidateConfig(&cfg)...)
+	if len(errs) > 0 {
+		return nil, errs
+	}
 	return &cfg, nil
 }
 
-// BuildRouterFromConfig constructs a RoleRouter and its ModelProvider instances from cfg.
-func BuildRouterFromConfig(cfg *Config) (*RoleRouter, error) {
+// ValidateConfig checks structural, type, reference, and budget invariants for a parsed Config.
+func ValidateConfig(cfg *Config) []ConfigValidationError {
 	if cfg == nil {
-		return nil, fmt.Errorf("model config cannot be nil")
+		return []ConfigValidationError{{Path: "/", Message: "config cannot be nil"}}
+	}
+
+	var errs []ConfigValidationError
+	if strings.TrimSpace(cfg.SchemaVersion) != "" && cfg.SchemaVersion != ConfigSchemaVersionV1 {
+		errs = append(errs, ConfigValidationError{
+			Path:    "/schemaVersion",
+			Message: fmt.Sprintf("must equal %q (got %q)", ConfigSchemaVersionV1, cfg.SchemaVersion),
+		})
+	}
+
+	if len(cfg.Providers) == 0 {
+		errs = append(errs, ConfigValidationError{
+			Path:    "/providers",
+			Message: "at least one provider must be configured",
+		})
+	} else {
+		provNames := make([]string, 0, len(cfg.Providers))
+		for name := range cfg.Providers {
+			provNames = append(provNames, name)
+		}
+		sort.Strings(provNames)
+		for _, name := range provNames {
+			pc := cfg.Providers[name]
+			if strings.TrimSpace(name) == "" {
+				errs = append(errs, ConfigValidationError{Path: "/providers", Message: "provider key must not be empty"})
+				continue
+			}
+			provType := strings.ToLower(strings.TrimSpace(pc.Type))
+			if !isValidProviderType(provType) {
+				errs = append(errs, ConfigValidationError{
+					Path:    "/providers/" + name + "/type",
+					Message: fmt.Sprintf("unsupported provider type %q (expected ollama, openai-compat, gemini, vertex, or anthropic)", pc.Type),
+				})
+			}
+			if strings.TrimSpace(pc.Model) == "" {
+				errs = append(errs, ConfigValidationError{
+					Path:    "/providers/" + name + "/model",
+					Message: "model must be a non-empty string",
+				})
+			}
+			if strings.TrimSpace(pc.BaseURL) != "" {
+				u, uErr := url.Parse(strings.TrimSpace(pc.BaseURL))
+				if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/providers/" + name + "/baseUrl",
+						Message: fmt.Sprintf("invalid baseUrl %q: expected http:// or https:// URL", pc.BaseURL),
+					})
+				}
+			}
+			if strings.TrimSpace(pc.Mode) != "" {
+				mode := strings.ToLower(strings.TrimSpace(pc.Mode))
+				if mode != "native" && mode != "openai-compat" {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/providers/" + name + "/mode",
+						Message: fmt.Sprintf("invalid mode %q (expected native or openai-compat)", pc.Mode),
+					})
+				}
+			}
+			if pc.TimeoutMS < 0 {
+				errs = append(errs, ConfigValidationError{
+					Path:    "/providers/" + name + "/timeoutMs",
+					Message: "timeoutMs must be >= 0",
+				})
+			}
+			if pc.Pricing.InputPer1M < 0 {
+				errs = append(errs, ConfigValidationError{
+					Path:    "/providers/" + name + "/pricing/inputPer1m",
+					Message: "inputPer1m must be >= 0",
+				})
+			}
+			if pc.Pricing.OutputPer1M < 0 {
+				errs = append(errs, ConfigValidationError{
+					Path:    "/providers/" + name + "/pricing/outputPer1m",
+					Message: "outputPer1m must be >= 0",
+				})
+			}
+		}
+	}
+
+	validRoles := map[RoleID]bool{
+		RolePlanner:        true,
+		RoleActor:          true,
+		RoleVisualVerifier: true,
+		RoleAssertionJudge: true,
+		RoleFailureTriager: true,
+		RoleSelfHealer:     true,
+		RoleCoverageMapper: true,
+	}
+	roleKeys := make([]string, 0, len(cfg.Roles))
+	for rID := range cfg.Roles {
+		roleKeys = append(roleKeys, string(rID))
+	}
+	sort.Strings(roleKeys)
+	for _, rKey := range roleKeys {
+		rID := RoleID(rKey)
+		rc := cfg.Roles[rID]
+		if !validRoles[rID] {
+			errs = append(errs, ConfigValidationError{
+				Path:    "/roles/" + rKey,
+				Message: fmt.Sprintf("unknown roleId %q (expected ROLE-01..ROLE-07)", rKey),
+			})
+		}
+		if strings.TrimSpace(rc.Primary) == "" {
+			errs = append(errs, ConfigValidationError{
+				Path:    "/roles/" + rKey + "/primary",
+				Message: "primary provider is required",
+			})
+		} else if _, ok := cfg.Providers[rc.Primary]; !ok {
+			errs = append(errs, ConfigValidationError{
+				Path:    "/roles/" + rKey + "/primary",
+				Message: fmt.Sprintf("references unknown provider %q", rc.Primary),
+			})
+		}
+		seen := map[string]bool{}
+		if strings.TrimSpace(rc.Primary) != "" {
+			seen[rc.Primary] = true
+		}
+		for i, fb := range rc.Fallbacks {
+			fbPath := fmt.Sprintf("/roles/%s/fallbacks/%d", rKey, i)
+			if strings.TrimSpace(fb) == "" {
+				errs = append(errs, ConfigValidationError{Path: fbPath, Message: "fallback provider name must not be empty"})
+				continue
+			}
+			if _, ok := cfg.Providers[fb]; !ok {
+				errs = append(errs, ConfigValidationError{Path: fbPath, Message: fmt.Sprintf("references unknown provider %q", fb)})
+			} else if seen[fb] {
+				errs = append(errs, ConfigValidationError{Path: fbPath, Message: fmt.Sprintf("duplicate provider %q in role chain", fb)})
+			}
+			seen[fb] = true
+		}
+	}
+
+	if cfg.Budget.MaxUSDPerRun < 0 {
+		errs = append(errs, ConfigValidationError{Path: "/budget/maxUsdPerRun", Message: "maxUsdPerRun must be >= 0"})
+	}
+	if cfg.Budget.MaxTriagePerRun < 0 {
+		errs = append(errs, ConfigValidationError{Path: "/budget/maxTriagePerRun", Message: "maxTriagePerRun must be >= 0"})
+	}
+	if cfg.Budget.MaxTokensPerCall < 0 {
+		errs = append(errs, ConfigValidationError{Path: "/budget/maxTokensPerCall", Message: "maxTokensPerCall must be >= 0"})
+	}
+
+	return errs
+}
+
+func isValidProviderType(t string) bool {
+	switch t {
+	case "ollama", "openai", "openai-compat", "vllm", "lmstudio", "vercel-ai-gateway", "gemini", "vertex", "anthropic":
+		return true
+	default:
+		return false
+	}
+}
+
+func sortedRawKeys(m map[string]json.RawMessage) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// BuildRouterFromConfig validates cfg (ASY-SCHEMA-001) and constructs a RoleRouter and its ModelProvider instances.
+func BuildRouterFromConfig(cfg *Config) (*RoleRouter, error) {
+	if errs := ValidateConfig(cfg); len(errs) > 0 {
+		return nil, &ConfigSchemaError{
+			Code:   "ASY-SCHEMA-001",
+			Errors: errs,
+		}
 	}
 
 	built := make(map[string]ModelProvider, len(cfg.Providers))

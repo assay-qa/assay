@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/assay-qa/assay/internal/telemetry"
 )
 
 // RouterOptions configures RoleRouter provider chains, token pricing, and budget caps.
@@ -13,6 +15,7 @@ type RouterOptions struct {
 	Providers         map[RoleID][]ModelProvider
 	PricingByProvider map[string]Pricing
 	Budget            BudgetConfig
+	Tracer            *telemetry.Tracer
 }
 
 // InvokeRequest encapsulates one role invocation with untrusted DOM/AX evidence to nonce-wrap (ADR-009).
@@ -66,6 +69,7 @@ type RoleRouter struct {
 	providers   map[RoleID][]ModelProvider
 	pricing     map[string]Pricing
 	budget      BudgetConfig
+	tracer      *telemetry.Tracer
 	tokensIn    int
 	tokensOut   int
 	totalCost   float64
@@ -79,7 +83,36 @@ func NewRoleRouter(opts RouterOptions) *RoleRouter {
 		providers: opts.Providers,
 		pricing:   opts.PricingByProvider,
 		budget:    applyBudgetDefaults(opts.Budget),
+		tracer:    opts.Tracer,
 	}
+}
+
+// SetTracer attaches or replaces the OpenTelemetry tracer used by InvokeRole spans.
+func (r *RoleRouter) SetTracer(t *telemetry.Tracer) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.tracer = t
+	r.mu.Unlock()
+}
+
+// Tracer returns the configured OpenTelemetry tracer (nil if unset).
+func (r *RoleRouter) Tracer() *telemetry.Tracer {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.tracer
+}
+
+// HasRole reports whether at least one provider is configured for role.
+func (r *RoleRouter) HasRole(role RoleID) bool {
+	if r == nil {
+		return false
+	}
+	return len(r.providers[role]) > 0
 }
 
 // Totals returns accumulated input tokens, output tokens, USD spend, and triage calls.
@@ -100,7 +133,32 @@ func (r *RoleRouter) Invocations() []InvocationRecord {
 
 // InvokeRole wraps untrusted evidence with ADR-009 nonces, enforces ASY-COST-CAP pre-flight,
 // validates output against schemas/roles.v1.json (with 1x ASY-MOD-SCHEMA repair retry), and fails over across providers.
-func (r *RoleRouter) InvokeRole(ctx context.Context, req InvokeRequest) (InvokeResult, error) {
+func (r *RoleRouter) InvokeRole(ctx context.Context, req InvokeRequest) (res InvokeResult, retErr error) {
+	tr := r.Tracer()
+	if tr.Enabled() {
+		var sp *telemetry.Span
+		ctx, sp = tr.StartSpan(ctx, "assay.model.invoke", map[string]any{
+			telemetry.AttrRoleID:    string(req.RoleID),
+			telemetry.AttrAIInvoked: true,
+		})
+		defer func() {
+			sp.SetAttributes(map[string]any{
+				telemetry.AttrProvider:   res.Provider,
+				telemetry.AttrModelID:    res.Model,
+				telemetry.AttrTokensIn:   res.TokensIn,
+				telemetry.AttrTokensOut:  res.TokensOut,
+				telemetry.AttrCostUSD:    res.CostUSD,
+				telemetry.AttrRetryCount: res.RetriesUsed,
+			})
+			if retErr != nil {
+				sp.SetStatus(telemetry.StatusError, retErr.Error())
+			} else {
+				sp.SetStatus(telemetry.StatusOK, "")
+			}
+			sp.End()
+		}()
+	}
+
 	validatedImages, err := ValidateImageAttachments(req.RoleID, req.Images)
 	if err != nil {
 		return InvokeResult{}, err

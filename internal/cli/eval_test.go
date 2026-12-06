@@ -127,3 +127,58 @@ func TestEvalCLIInvalidFlagsAndUnknownSuiteReturnConfigExit(t *testing.T) {
 		t.Fatalf("expected ExitConfigOrInfra (%d) for --profile without --config, got %d", ExitConfigOrInfra, code)
 	}
 }
+
+func TestEvalCLISuiteFilteringAndSoftGates(t *testing.T) {
+	for _, tc := range []struct {
+		suite    string
+		minCases int
+	}{
+		{suite: eval.SuiteTriage, minCases: 28},
+		{suite: eval.SuiteSoft, minCases: 12},
+		{suite: eval.SuiteAll, minCases: 52},
+	} {
+		t.Run("suite_"+tc.suite, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			code := ExecuteWithDeps([]string{"eval", "--suite", tc.suite, "--json"}, &out, &errBuf, Dependencies{})
+			if code != ExitOK {
+				t.Fatalf("expected exit 0 for suite %s, got %d (stderr=%s)", tc.suite, code, errBuf.String())
+			}
+			var rep eval.Report
+			if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+				t.Fatalf("unmarshal eval JSON: %v", err)
+			}
+			if rep.Suite != tc.suite || rep.Metrics.TotalCases < tc.minCases || !rep.Gates.AllPassed {
+				t.Fatalf("unexpected suite %s report: metrics=%+v gates=%+v", tc.suite, rep.Metrics, rep.Gates)
+			}
+		})
+	}
+
+	t.Run("soft_gate_failure_returns_exit_1", func(t *testing.T) {
+		badSoftRouter := model.NewRoleRouter(model.RouterOptions{
+			Providers: map[model.RoleID][]model.ModelProvider{
+				model.RoleAssertionJudge: {&cliEvalProvider{
+					name:    "bad-soft",
+					content: `{"verdict":"FAIL","confidence":0.95,"citedEvidenceIds":["snapshot_current"],"reasoning":"false positive"}`,
+				}},
+				model.RoleVisualVerifier: {&cliEvalProvider{
+					name:    "bad-visual",
+					content: `{"verdict":"FAIL","confidence":0.95,"regionBoxes":[],"citedDiffMetrics":["pixelDiffPct"],"reasoning":"false positive"}`,
+				}},
+			},
+		})
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"eval", "--suite", "soft", "--profile", "bad-soft", "--json"}, &out, &errBuf, Dependencies{
+			EvalRouter: badSoftRouter,
+		})
+		if code != ExitTestFail {
+			t.Fatalf("expected ExitTestFail (%d) on Soft FP gate breach, got %d (stderr=%s)", ExitTestFail, code, errBuf.String())
+		}
+		var rep eval.Report
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal JSON: %v", err)
+		}
+		if rep.Gates.SoftFPPassed || rep.Gates.AllPassed {
+			t.Fatalf("expected SoftFPPassed=false, got %+v", rep.Gates)
+		}
+	})
+}

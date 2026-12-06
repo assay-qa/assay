@@ -1,0 +1,84 @@
+{
+  "$schema": "https://assay-qa.dev/schemas/assay.test.v1.json",
+  "schemaVersion": "assay.test.v1",
+  "id": "tst_desktop_settings_01",
+  "title": "Native desktop settings toggle and persistence check",
+  "driver": "desktop",
+  "metadata": {
+    "acRefs": ["DESK-42#AC-1"],
+    "tags": ["desktop", "smoke", "settings"],
+    "readOnlySafe": false,
+    "authoredBy": "qa-lead@example.dev"
+  },
+  "environment": {
+    "appName": "AcmeStudio",
+    "desktopArgs": ["--profile=clean-test"],
+    "cleanupCloseApp": true
+  },
+  "steps": [
+    {
+      "id": "step_1",
+      "order": 1,
+      "intent": "Launch AcmeStudio desktop application and verify main window appears",
+      "driverTarget": "desktop",
+      "action": "launch",
+      "input": { "app": "AcmeStudio", "waitTreeMs": 10000 },
+      "assertions": [
+        {
+          "id": "a_window_open",
+          "mode": "hard",
+          "kind": "desktop_window_exists",
+          "expected": "AcmeStudio",
+          "acClauseId": "DESK-42#AC-1"
+        }
+      ]
+    },
+    {
+      "id": "step_2",
+      "order": 2,
+      "intent": "Open Preferences dialog via native toolbar button",
+      "driverTarget": "desktop",
+      "action": "click",
+      "surface": "dialog",
+      "target": {
+        "primary": { "by": "desktop_role_name", "role": "button", "name": "Preferences", "exact": true },
+        "fallbacks": [
+          { "by": "native_id", "value": "btn-open-preferences" },
+          { "by": "text", "value": "Preferences" }
+        ]
+      },
+      "assertions": [
+        {
+          "id": "a_prefs_surface",
+          "mode": "hard",
+          "kind": "desktop_surface_present",
+          "expected": "dialog"
+        }
+      ]
+    },
+    {
+      "id": "step_3",
+      "order": 3,
+      "intent": "Save updated preferences and verify confirmation notification",
+      "driverTarget": "desktop",
+      "action": "click",
+      "surface": "dialog",
+      "target": {
+        "primary": { "by": "desktop_role_name", "role": "button", "name": "Save Settings", "exact": true },
+        "fallbacks": [
+          { "by": "native_id", "value": "btn-save-settings" }
+        ]
+      },
+      "assertions": [
+        {
+          "id": "a_saved_notif",
+          "mode": "hard",
+          "kind": "desktop_notification_text",
+          "expected": "Preferences saved",
+          "acClauseId": "DESK-42#AC-1"
+        }
+      ]
+    }
+  ],
+  "budget": { "maxStepRetries": 1, "timeoutMs": 30000 }
+}

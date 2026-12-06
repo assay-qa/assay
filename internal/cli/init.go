@@ -26,7 +26,7 @@ func runInit(args []string, stdout, stderr io.Writer, _ Dependencies) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	driverFlag := fs.String("driver", "web", "Primary target driver (web|desktop|hybrid)")
-	ciFlag := fs.String("ci", "github", "CI workflow template to generate (github|none)")
+	ciFlag := fs.String("ci", "github", "CI workflow template to generate (github|gitlab|none)")
 	dirFlag := fs.String("dir", ".", "Target workspace directory to initialize")
 	force := fs.Bool("force", false, "Overwrite existing scaffolded files")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
@@ -35,7 +35,7 @@ func runInit(args []string, stdout, stderr io.Writer, _ Dependencies) int {
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "Usage: assay init [--driver web|desktop|hybrid] [--ci github|none] [--dir <path>] [--force] [--json]")
+		fmt.Fprintln(stderr, "Usage: assay init [--driver web|desktop|hybrid] [--ci github|gitlab|none] [--dir <path>] [--force] [--json]")
 		return ExitConfigOrInfra
 	}
 
@@ -76,10 +76,17 @@ func runInit(args []string, stdout, stderr io.Writer, _ Dependencies) int {
 		{relPath: "assay.config.json", content: cfgBytes, perm: 0o644},
 		{relPath: filepath.Join("tests", "smoke.assay.json"), content: specBytes, perm: 0o644},
 	}
-	if normalizedCI == "github" {
+	switch normalizedCI {
+	case "github":
 		files = append(files, scaffoldFile{
 			relPath: filepath.Join(".github", "workflows", "assay.yml"),
 			content: []byte(githubWorkflowTemplate()),
+			perm:    0o644,
+		})
+	case "gitlab":
+		files = append(files, scaffoldFile{
+			relPath: ".gitlab-ci.yml",
+			content: []byte(gitlabWorkflowTemplate()),
 			perm:    0o644,
 		})
 	}
@@ -138,10 +145,12 @@ func normalizeInitCI(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "github":
 		return "github", nil
+	case "gitlab":
+		return "gitlab", nil
 	case "none":
 		return "none", nil
 	default:
-		return "", fmt.Errorf("unsupported --ci %q (expected github or none)", raw)
+		return "", fmt.Errorf("unsupported --ci %q (expected github, gitlab, or none)", raw)
 	}
 }
 
@@ -354,55 +363,64 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   assay-e2e:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27'
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Install agent-browser
-        run: npm install -g agent-browser && agent-browser install --with-deps
-
-      - name: Validate Assay specs
-        run: assay validate tests/**/*.assay.json
-
       - name: Run Assay E2E suite
         id: assay
-        run: |
-          set +e
-          assay run \
-            --parallel 4 \
-            --evidence-dir .assay/evidence \
-            --triage \
-            --config assay.config.json \
-            --junit reports/junit.xml \
-            --sarif reports/assay.sarif \
-            --allow-quarantined-pass \
-            "tests/**/*.assay.json"
-          code=$?
-          set -e
-          if [ "$code" -eq 3 ]; then
-            echo "::warning::Assay passed active tests; quarantined flaky tests failed (exit 3)."
-            exit 0
-          fi
-          exit "$code"
-
-      - name: Upload JUnit, SARIF, and Evidence Bundles
-        if: always()
-        uses: actions/upload-artifact@v4
+        uses: assay-qa/action@v1
         with:
-          name: assay-reports
-          path: |
-            reports/
-            .assay/evidence/
+          suite: 'tests/**/*.assay.json'
+          env: 'staging'
+          parallel: '4'
+          config: 'assay.config.json'
+          triage-on-fail: 'true'
+          post-pr-comment: 'true'
+          allow-quarantined-pass: 'false'
+`
+}
+
+func gitlabWorkflowTemplate() string {
+	return `stages:
+  - test
+
+assay-e2e:
+  stage: test
+  image: ghcr.io/assay-qa/assay-runner:latest
+  script:
+    - assay validate assay.config.json tests/**/*.assay.json
+    - |
+      set +e
+      assay run \
+        --parallel 4 \
+        --evidence-dir .assay/evidence \
+        --triage \
+        --config assay.config.json \
+        --junit reports/junit.xml \
+        --sarif reports/assay.sarif \
+        --allow-quarantined-pass \
+        "tests/**/*.assay.json"
+      code=$?
+      set -e
+      if [ "$code" -eq 3 ]; then
+        echo "Assay passed active tests; quarantined flaky tests failed (exit 3)."
+        exit 0
+      fi
+      exit "$code"
+  artifacts:
+    when: always
+    reports:
+      junit: reports/junit.xml
+    paths:
+      - reports/
+      - .assay/evidence/
 `
 }
 

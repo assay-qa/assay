@@ -37,7 +37,7 @@ jobs:
         run: go build -o assay ./cmd/assay
 
       - name: Validate example test specs
-        run: ./assay validate examples/web-checkout-promo.assay.json examples/hybrid-electron-export.assay.json
+        run: ./assay validate examples/*.assay.json
 
   studio-ui:
     name: Studio SPA & Go Embed (${{ matrix.os }})

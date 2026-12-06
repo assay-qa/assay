@@ -1,0 +1,82 @@
+{
+  "$schema": "https://assay-qa.dev/schemas/assay.test.v1.json",
+  "schemaVersion": "assay.test.v1",
+  "id": "tst_prod_readonly_smoke_01",
+  "title": "Read-only production landing & catalog availability check",
+  "driver": "web",
+  "metadata": {
+    "acRefs": ["OPS-101#AC-1", "OPS-101#AC-2"],
+    "tags": ["production", "smoke", "read-only"],
+    "readOnlySafe": true,
+    "authoredBy": "sre-release@example.dev"
+  },
+  "environment": {
+    "baseUrlVar": "BASE_URL",
+    "allowedDomains": ["app.example.dev", "api.example.dev"]
+  },
+  "steps": [
+    {
+      "id": "step_1",
+      "order": 1,
+      "intent": "Open production landing page and confirm zero runtime or console errors",
+      "driverTarget": "web",
+      "action": "open",
+      "input": { "url": "{{BASE_URL}}/" },
+      "assertions": [
+        {
+          "id": "a_landing_url",
+          "mode": "hard",
+          "kind": "url_matches",
+          "expected": "**/*",
+          "acClauseId": "OPS-101#AC-1"
+        },
+        {
+          "id": "a_zero_console",
+          "mode": "hard",
+          "kind": "console_zero_errors",
+          "expected": true,
+          "acClauseId": "OPS-101#AC-1"
+        },
+        {
+          "id": "a_zero_page_err",
+          "mode": "hard",
+          "kind": "page_zero_errors",
+          "expected": true
+        }
+      ]
+    },
+    {
+      "id": "step_2",
+      "order": 2,
+      "intent": "Navigate read-only to public catalog page and confirm API 200 and zero serious a11y violations",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "link", "name": "Catalog", "exact": true },
+        "fallbacks": [
+          { "by": "testid", "value": "nav-catalog-link" },
+          { "by": "text", "value": "Catalog" }
+        ]
+      },
+      "assertions": [
+        {
+          "id": "a_catalog_net",
+          "mode": "hard",
+          "kind": "network_status",
+          "urlFilter": "/api/v1/catalog",
+          "method": "GET",
+          "expected": 200,
+          "acClauseId": "OPS-101#AC-2"
+        },
+        {
+          "id": "a_catalog_a11y",
+          "mode": "hard",
+          "kind": "a11y_zero_violations",
+          "expected": "serious",
+          "acClauseId": "OPS-101#AC-2"
+        }
+      ]
+    }
+  ],
+  "budget": { "maxStepRetries": 1, "timeoutMs": 20000 }
+}

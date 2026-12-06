@@ -61,8 +61,8 @@ func TestInitCommand(t *testing.T) {
 			t.Fatalf("read workflow: %v", err)
 		}
 		wf := string(wfRaw)
-		if !strings.Contains(wf, "assay run") || !strings.Contains(wf, "--junit") || !strings.Contains(wf, "--sarif") || !strings.Contains(wf, "--allow-quarantined-pass") {
-			t.Fatalf("workflow missing expected Assay CI flags:\n%s", wf)
+		if !strings.Contains(wf, "uses: assay-qa/action@v1") || !strings.Contains(wf, "triage-on-fail") || !strings.Contains(wf, "post-pr-comment") {
+			t.Fatalf("workflow missing expected assay-qa/action@v1 inputs:\n%s", wf)
 		}
 
 		// Idempotent second run without --force skips existing files.
@@ -120,6 +120,23 @@ func TestInitCommand(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ci_gitlab_generates_valid_pipeline", func(t *testing.T) {
+		dir := t.TempDir()
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"init", "--dir", dir, "--ci", "gitlab", "--json"}, &out, &errBuf, Dependencies{})
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 for --ci gitlab, got %d (stderr=%s)", code, errBuf.String())
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, ".gitlab-ci.yml"))
+		if err != nil {
+			t.Fatalf("read .gitlab-ci.yml: %v", err)
+		}
+		gl := string(raw)
+		if !strings.Contains(gl, "ghcr.io/assay-qa/assay-runner") || !strings.Contains(gl, "--junit reports/junit.xml") || !strings.Contains(gl, "--allow-quarantined-pass") {
+			t.Fatalf("unexpected .gitlab-ci.yml content:\n%s", gl)
+		}
+	})
 
 	t.Run("invalid_driver_or_ci_returns_exit_2", func(t *testing.T) {
 		var out, errBuf bytes.Buffer

@@ -61,12 +61,16 @@ type ActionResult struct {
 
 // SessionConfig supplies pre-navigation containment, mocks, and runtime options for a driver session.
 type SessionConfig struct {
-	Env             string             `json:"env,omitempty"`
-	BaseURL         string             `json:"baseUrl,omitempty"`
-	AllowedDomains  []string           `json:"allowedDomains,omitempty"`
-	ActionPolicy    *ActionPolicy      `json:"actionPolicy,omitempty"`
-	AuthProfile     string             `json:"authProfile,omitempty"`
-	AppName         string             `json:"appName,omitempty"`
+	Env                  string             `json:"env,omitempty"`
+	BaseURL              string             `json:"baseUrl,omitempty"`
+	AllowedDomains       []string           `json:"allowedDomains,omitempty"`
+	ActionPolicy         *ActionPolicy      `json:"actionPolicy,omitempty"`
+	AuthProfile          string             `json:"authProfile,omitempty"`
+	AuthStatePath        string             `json:"authStatePath,omitempty"`
+	BrowserProfile       string             `json:"browserProfile,omitempty"`
+	AuthMode             string             `json:"authMode,omitempty"`
+	DeferAuthLoginToStep bool               `json:"deferAuthLoginToStep,omitempty"`
+	AppName              string             `json:"appName,omitempty"`
 	DesktopArgs     []string           `json:"desktopArgs,omitempty"`
 	CleanupCloseApp bool               `json:"cleanupCloseApp,omitempty"`
 	NetworkMocks    []spec.NetworkMock `json:"networkMocks,omitempty"`

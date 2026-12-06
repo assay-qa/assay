@@ -124,6 +124,7 @@ type BrowserDriver struct {
 	sessionID       string
 	cfg             SessionConfig
 	abortedPatterns []string
+	authResolution  AuthResolution
 }
 
 // NewBrowserDriver constructs a BrowserDriver with safe defaults.
@@ -211,7 +212,14 @@ func (b *BrowserDriver) ConnectCDP(ctx context.Context, sessionID string, port i
 	return b.registerNetworkMocks(ctx, mocks, timeout)
 }
 
-// OpenSession launches an isolated agent-browser session on about:blank with allowedDomains and networkMocks.
+// AuthResolution returns the SRS-005 auth strategy resolved for the current session.
+func (b *BrowserDriver) AuthResolution() AuthResolution {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.authResolution
+}
+
+// OpenSession launches an isolated agent-browser session on about:blank with allowedDomains, auth isolation, and networkMocks.
 func (b *BrowserDriver) OpenSession(ctx context.Context, sessionID string) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return fmt.Errorf("sessionID must be non-empty")
@@ -224,13 +232,22 @@ func (b *BrowserDriver) OpenSession(ctx context.Context, sessionID string) error
 		b.mu.Unlock()
 		return pErr
 	}
+	authRes, _ := ResolveSessionAuth(cfg)
+	b.authResolution = authRes
 	b.sessionID = sessionID
 	mocks := append([]spec.NetworkMock(nil), b.cfg.NetworkMocks...)
 	timeout := b.cfg.DefaultTimeout
+	deferAuthLogin := cfg.DeferAuthLoginToStep
+	browserProfile := strings.TrimSpace(cfg.BrowserProfile)
 	b.abortedPatterns = nil
 	b.mu.Unlock()
 
 	openArgs := []string{"open"}
+	if authRes.Strategy == AuthStrategyState && authRes.StatePath != "" {
+		openArgs = append([]string{"--state", authRes.StatePath}, openArgs...)
+	} else if browserProfile != "" {
+		openArgs = append([]string{"--profile", browserProfile}, openArgs...)
+	}
 	res, out, err := b.runCLI(ctx, openArgs, timeout, allowedDomains)
 	if err != nil {
 		return fmt.Errorf("open session %q: %w", sessionID, err)
@@ -238,7 +255,19 @@ func (b *BrowserDriver) OpenSession(ctx context.Context, sessionID string) error
 	if !res.ok(out) {
 		return fmt.Errorf("open session %q failed: %s", sessionID, res.errorMessage(out))
 	}
-	return b.registerNetworkMocks(ctx, mocks, timeout)
+	if err := b.registerNetworkMocks(ctx, mocks, timeout); err != nil {
+		return err
+	}
+	if authRes.Strategy == AuthStrategyAuthLogin && authRes.Profile != "" && !deferAuthLogin {
+		loginRes, loginOut, loginErr := b.runCLI(ctx, []string{"auth", "login", authRes.Profile}, timeout, nil)
+		if loginErr != nil {
+			return fmt.Errorf("auth login %q (session %q): %w", authRes.Profile, sessionID, loginErr)
+		}
+		if !loginRes.ok(loginOut) {
+			return fmt.Errorf("auth login %q (session %q) failed: %s", authRes.Profile, sessionID, loginRes.errorMessage(loginOut))
+		}
+	}
+	return nil
 }
 
 func (b *BrowserDriver) registerNetworkMocks(ctx context.Context, mocks []spec.NetworkMock, timeout time.Duration) error {

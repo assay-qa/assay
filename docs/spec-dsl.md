@@ -7,7 +7,7 @@ Every test file is a Git-versioned JSON document validated against [`../schemas/
 - `schemaVersion`: Must be `"assay.test.v1"`.
 - `driver`: `"web"`, `"desktop"`, or `"hybrid-electron"`.
 - `metadata`: Includes `acRefs[]` (linking specs to acceptance criteria), `tags[]`, and `readOnlySafe` (required when `--env production` is active).
-- `environment`: Configures `baseUrlVar`, `allowedDomains[]`, `authProfile`, `appName`/`desktopArgs`/`cleanupCloseApp`, and declarative `networkMocks[]`.
+- `environment`: Configures `baseUrlVar`, `allowedDomains[]`, `authProfile`, `authStatePath`, `authMode` (`auto|auth-login|vault|state`), `appName`/`desktopArgs`/`cleanupCloseApp`, and declarative `networkMocks[]`. When `allowedDomains` is active (`--allowed-domains` / `--env production`), Assay enforces `SRS-005` isolation by auto-selecting vault `auth login` over `--state` and surfacing `ASY-DRV-POLICY` guidance on conflicts.
 - `steps[]`: Non-empty list of steps with unique IDs, `driverTarget` (`"web"` or `"desktop"`), `surface` (optional native desktop window/sheet/dialog scope), and mandatory plain-English `intent`.
 - `target`: Multi-signal locator chain (`primary` + ordered `fallbacks[]`) using `testid`, `role`, `label`, `placeholder`, `native_id`, `desktop_role_name`, `hint`, `css`, `xpath`, or `text`.
 - `assertions[]`:
@@ -27,7 +27,7 @@ Reference examples in [`../examples/`](../examples/):
 `assay.config.json` is validated against [`../schemas/assay.config.v1.json`](../schemas/assay.config.v1.json) (`assay validate assay.config.json`):
 
 - `schemaVersion`: `"assay.config.v1"`.
-- `providers`: Named backends (`ollama`, `openai-compat`, `gemini`, `vertex`, `anthropic`, etc.) with `model`, `baseUrl`, `apiKeyEnv`, `timeoutMs`, and token `pricing`.
+- `providers`: Named backends (`ollama`, `openai-compat`, `gemini`, `vertex`, `anthropic`, `bedrock`, etc.) with `model`, `baseUrl`, `apiKeyEnv`, `region`, `timeoutMs`, and token `pricing`.
 - `roles`: Binds `ROLE-01`..`ROLE-07` to a `primary` provider and ordered `fallbacks[]`.
 - `budget`: Enforces `maxUsdPerRun`, `maxTriagePerRun`, and `maxTokensPerCall`.
 
@@ -35,7 +35,7 @@ Reference examples in [`../examples/`](../examples/):
 
 ## Production Read-Only & Observability Flags
 
-- **Production Containment:** `assay run --env production --allowed-domains app.example.dev --action-policy production ...` enforces `metadata.readOnlySafe == true`, domain allowlisting, and read-only action policies.
+- **Production Containment & Auth Parity:** `assay run --env production --allowed-domains app.example.dev --action-policy production ...` enforces `metadata.readOnlySafe == true`, domain allowlisting, read-only action policies, and `SRS-005` vault `auth login` isolation (`--auth-state` / `--auth-mode` overrides).
 - **OpenTelemetry Spans:** Pass `--otel-endpoint <url>` (or set `OTEL_EXPORTER_OTLP_ENDPOINT`) and/or `--trace-out <path.jsonl>` to emit correlated `assay.run` → `assay.step` → `assay.model.invoke` spans tagged with `assay.run_id`, `assay.test_id`, `assay.step_id`, `assay.driver`, `assay.ai_invoked`, `assay.role_id`, `assay.model_id`, `assay.tokens_in`, `assay.tokens_out`, and `assay.cost_usd`. Disabled by default with zero network overhead.
 
 ---

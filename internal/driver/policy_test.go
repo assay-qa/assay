@@ -251,3 +251,139 @@ func TestParseActionPolicy(t *testing.T) {
 		t.Fatalf("expected ASY-DRV-POLICY error on missing file, got %v", err)
 	}
 }
+
+func TestSRS005AuthProfileIsolationAndParity(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("allowed_domains_auto_selects_auth_login_over_state_and_emits_guidance", func(t *testing.T) {
+		var recorded [][]string
+		b := NewBrowserDriver(WithCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
+			recorded = append(recorded, append([]string(nil), args...))
+			return CommandOutput{Stdout: `{"success":true,"data":{"loggedIn":true}}`}, nil
+		}))
+		b.ConfigureSession(SessionConfig{
+			Env:            "staging",
+			AllowedDomains: []string{"app.example.com"},
+			AuthProfile:    "customer-standard",
+			AuthStatePath:  ".assay/state.json",
+		})
+		if err := b.OpenSession(ctx, "auth_parity_1"); err != nil {
+			t.Fatalf("OpenSession auto-fallback failed: %v", err)
+		}
+		res := b.AuthResolution()
+		if res.Strategy != AuthStrategyAuthLogin || !res.FellBackToAuth || res.Profile != "customer-standard" {
+			t.Fatalf("unexpected AuthResolution: %+v", res)
+		}
+		if !strings.Contains(res.Guidance, "auth login customer-standard") || !strings.Contains(res.Guidance, "--allowed-domains") {
+			t.Fatalf("expected clear SRS-005 guidance, got %q", res.Guidance)
+		}
+		if len(recorded) != 2 {
+			t.Fatalf("expected 2 CLI calls (open + auth login), got %d (%+v)", len(recorded), recorded)
+		}
+		for _, call := range recorded {
+			joined := strings.Join(call, " ")
+			if strings.Contains(joined, "--state") {
+				t.Fatalf("must never pass --state alongside --allowed-domains: %q", joined)
+			}
+		}
+		if !strings.Contains(strings.Join(recorded[0], " "), "--allowed-domains app.example.com") {
+			t.Fatalf("expected --allowed-domains on open, got %v", recorded[0])
+		}
+		if !strings.Contains(strings.Join(recorded[1], " "), "auth login customer-standard") {
+			t.Fatalf("expected auth login customer-standard, got %v", recorded[1])
+		}
+	})
+
+	t.Run("defer_auth_login_to_step_skips_duplicate_open_login", func(t *testing.T) {
+		var recorded [][]string
+		b := NewBrowserDriver(WithCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
+			recorded = append(recorded, append([]string(nil), args...))
+			return CommandOutput{Stdout: `{"success":true}`}, nil
+		}))
+		b.ConfigureSession(SessionConfig{
+			AllowedDomains:       []string{"app.example.com"},
+			AuthProfile:          "customer-standard",
+			DeferAuthLoginToStep: true,
+		})
+		if err := b.OpenSession(ctx, "auth_defer_1"); err != nil {
+			t.Fatalf("OpenSession deferred failed: %v", err)
+		}
+		if len(recorded) != 1 {
+			t.Fatalf("expected only open call when DeferAuthLoginToStep=true, got %+v", recorded)
+		}
+	})
+
+	t.Run("allowed_domains_rejects_state_without_vault_profile_and_explicit_state_mode_and_browser_profile", func(t *testing.T) {
+		cases := []struct {
+			name string
+			cfg  SessionConfig
+		}{
+			{
+				name: "state_only_with_allowed_domains",
+				cfg: SessionConfig{
+					AllowedDomains: []string{"app.example.com"},
+					AuthStatePath:  ".assay/state.json",
+				},
+			},
+			{
+				name: "explicit_state_mode_with_allowed_domains",
+				cfg: SessionConfig{
+					AllowedDomains: []string{"app.example.com"},
+					AuthProfile:    "customer-standard",
+					AuthStatePath:  ".assay/state.json",
+					AuthMode:       "state",
+				},
+			},
+			{
+				name: "json_path_in_authProfile_with_allowed_domains",
+				cfg: SessionConfig{
+					AllowedDomains: []string{"app.example.com"},
+					AuthProfile:    "./auth/customer.json",
+				},
+			},
+			{
+				name: "browser_profile_with_allowed_domains",
+				cfg: SessionConfig{
+					AllowedDomains: []string{"app.example.com"},
+					BrowserProfile: "Default",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				called := false
+				b := NewBrowserDriver(WithCommandRunner(func(context.Context, string, []string, []string) (CommandOutput, error) {
+					called = true
+					return CommandOutput{Stdout: `{"success":true}`}, nil
+				}))
+				b.ConfigureSession(tc.cfg)
+				err := b.OpenSession(ctx, "auth_conflict")
+				var polErr *PolicyError
+				if !errors.As(err, &polErr) || polErr.Code != ErrCodeDriverPolicy {
+					t.Fatalf("expected *PolicyError (%s), got %v", ErrCodeDriverPolicy, err)
+				}
+				if called {
+					t.Fatalf("driver CLI must not execute on SRS-005 auth/domain conflict")
+				}
+			})
+		}
+	})
+
+	t.Run("state_without_allowed_domains_passes_state_flag", func(t *testing.T) {
+		var recorded [][]string
+		b := NewBrowserDriver(WithCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
+			recorded = append(recorded, append([]string(nil), args...))
+			return CommandOutput{Stdout: `{"success":true}`}, nil
+		}))
+		b.ConfigureSession(SessionConfig{
+			AuthStatePath: ".assay/state.json",
+		})
+		if err := b.OpenSession(ctx, "auth_state_ok"); err != nil {
+			t.Fatalf("OpenSession state failed: %v", err)
+		}
+		if len(recorded) != 1 || !containsSlicePair(recorded[0], "--state", ".assay/state.json") {
+			t.Fatalf("expected --state .assay/state.json on open, got %+v", recorded)
+		}
+	})
+}

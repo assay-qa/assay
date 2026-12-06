@@ -31,7 +31,7 @@ flowchart LR
 
 - **Deterministic Replay First (`ADR-001`):** Hard assertions (`text`, `url`, `network_status`, `console_zero_errors`, `a11y_zero_violations`, Core Web Vitals, pixel diff, desktop AX assertions) evaluate in Go at `$0` LLM cost.
 - **Single Static Go Binary + Embedded React Studio (`ADR-002`):** Core CLI, runner, drivers, Model SPI, evidence scrubber, integrations, OpenTelemetry exporter, and Studio gateway ship in one static binary (`-tags embed_studio`) with Draft 2020-12 JSON Schemas in [`schemas/`](./schemas/).
-- **Pluggable Intelligence (`TSD-MOD-05`):** Bind local OSS inference (`Ollama`, `vLLM`, `LM Studio`) or commercial APIs (`Gemini`, `Vertex AI`, `OpenAI`, `Anthropic`, Vercel AI Gateway) behind strict role schemas (`ROLE-01`..`ROLE-07`), cost caps (`ASY-COST-CAP`), and ADR-009 prompt-injection nonces.
+- **Pluggable Intelligence (`TSD-MOD-05`):** Bind local OSS inference (`Ollama`, `vLLM`, `LM Studio`) or commercial APIs (`Gemini`, `Vertex AI`, `OpenAI`, `Anthropic`, `AWS Bedrock`, Vercel AI Gateway) behind strict role schemas (`ROLE-01`..`ROLE-07`), cost caps (`ASY-COST-CAP`), and ADR-009 prompt-injection nonces.
 - **Two-Tier Human Governance (`ADR-007`):** `ROLE-06` self-healing drafts RFC 6902 JSON Patches with dry-run replay verification and requires explicit QA Analyst or QA Lead approval before mutating any spec.
 - **Production Read-Only Containment:** Running with `--env production` enforces `metadata.readOnlySafe: true`, non-empty `--allowed-domains`, and read-only action policies (`ASY-DRV-POLICY`).
 
@@ -192,6 +192,7 @@ assay/
 
 - [Architecture & Module Map](./docs/architecture.md)
 - [Test Spec DSL (`assay.test.v1`, `assay.config.v1`) & Error Taxonomy](./docs/spec-dsl.md)
+- [v0.1.0 Golden Eval Benchmark Report (`52` Cases)](./docs/eval-benchmark-v0.1.0.md)
 - [Architecture Decision Records (`ADR-001`..`ADR-011`)](./docs/adr/README.md)
 - [Changelog](./CHANGELOG.md)
 - [Contributing Guide](./CONTRIBUTING.md)

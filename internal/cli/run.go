@@ -37,6 +37,9 @@ type RunConfig struct {
 	BaseURL        string
 	AllowedDomains []string
 	ActionPolicy   *driver.ActionPolicy
+	AuthStatePath  string
+	BrowserProfile string
+	AuthMode       string
 	Headed         bool
 	Timeout        time.Duration
 	SessionID      string
@@ -83,6 +86,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	baseURL := fs.String("base-url", "", "Override base URL ({{BASE_URL}}) for specs")
 	allowedDomainsFlag := fs.String("allowed-domains", "", "Comma-separated domain allowlist (required for --env production)")
 	actionPolicyFlag := fs.String("action-policy", "", "Action policy preset (read-only, production) or JSON file path")
+	authStateFlag := fs.String("auth-state", "", "Optional encrypted auth state JSON path (--state); auto-overridden by vault authProfile when --allowed-domains is active")
+	authModeFlag := fs.String("auth-mode", "", "Optional auth mode override (auto|auth-login|vault|state)")
 	headed := fs.Bool("headed", false, "Run browser in headed mode")
 	timeoutMS := fs.Int("timeout", 25000, "Default per-step timeout in milliseconds")
 	session := fs.String("session", "", "Session ID prefix for browser isolation")
@@ -341,6 +346,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				BaseURL:        trimmedBaseURL,
 				AllowedDomains: append([]string(nil), cliAllowedDomains...),
 				ActionPolicy:   parsedPolicy,
+				AuthStatePath:  strings.TrimSpace(*authStateFlag),
+				AuthMode:       strings.TrimSpace(*authModeFlag),
 				Headed:         *headed,
 				Timeout:        stepTimeout,
 				SessionID:      attemptSID,
@@ -442,11 +449,19 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 	quarantinedSet := make(map[string]bool)
 	newlyQuarantined := make(map[string]float64)
+	seenAuthGuidance := make(map[string]bool)
 
 	for _, res := range execResults {
 		report.Results = append(report.Results, res)
 		report.TotalLLMCalls += res.LLMCalls
 		report.TotalCostUSD += res.LLMCostUSD
+		if res.AuthGuidance != "" && !seenAuthGuidance[res.AuthGuidance] {
+			seenAuthGuidance[res.AuthGuidance] = true
+			report.Warnings = append(report.Warnings, res.AuthGuidance)
+			if !*jsonOut {
+				fmt.Fprintln(stderr, "warning:", res.AuthGuidance)
+			}
+		}
 
 		if res.EvidenceManifestPath != "" {
 			_ = saveRunBundleMeta(filepath.Dir(res.EvidenceManifestPath), RunBundleMeta{
@@ -944,6 +959,9 @@ func defaultRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 		BaseURL:        cfg.BaseURL,
 		AllowedDomains: cfg.AllowedDomains,
 		ActionPolicy:   cfg.ActionPolicy,
+		AuthStatePath:  cfg.AuthStatePath,
+		BrowserProfile: cfg.BrowserProfile,
+		AuthMode:       cfg.AuthMode,
 		Headed:         cfg.Headed,
 		SkipSoft:       cfg.SkipSoft,
 		StrictSoft:     cfg.StrictSoft,

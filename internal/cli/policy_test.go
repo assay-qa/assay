@@ -269,3 +269,122 @@ func TestRunProductionEnforcesActionPolicyEndToEnd(t *testing.T) {
 func CommandOutputOK() driver.CommandOutput {
 	return driver.CommandOutput{Stdout: `{"ok":true}`}
 }
+
+func TestRunAuthProfileParityCLI(t *testing.T) {
+	t.Run("auth_state_plus_allowed_domains_auto_selects_auth_login_and_surfaces_warning", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := writePolicyTestSpec(t, tmpDir, "auth_parity.assay.json", spec.TestSpec{
+			SchemaVer: spec.SchemaVersionV1,
+			ID:        "tst_auth_parity_ok",
+			Title:     "Auth profile fallback under allowed-domains",
+			Driver:    "web",
+			Metadata:  &spec.Metadata{ReadOnlySafe: true},
+			Environment: &spec.Environment{
+				AllowedDomains: []string{"app.example.com"},
+				AuthProfile:    "customer-standard",
+				AuthStatePath:  ".assay/state.json",
+			},
+			Steps: []spec.Step{
+				{ID: "s1", Order: 1, Intent: "Open status", DriverTarget: "web", Action: "open", Input: &spec.StepInput{URL: "https://app.example.com/status"}},
+			},
+		})
+
+		var calls [][]string
+		deps := Dependencies{
+			RunnerFactory: func(cfg RunConfig) (runner.Runner, error) {
+				drv := driver.NewBrowserDriver(
+					driver.WithProbeTimeout(20*time.Millisecond),
+					driver.WithCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (driver.CommandOutput, error) {
+						calls = append(calls, append([]string(nil), args...))
+						return driver.CommandOutput{Stdout: `{"success":true,"data":{"loggedIn":true}}`}, nil
+					}),
+				)
+				ver := verifier.NewHardVerifier(drv, verifier.HardOptions{PollTimeout: 20 * time.Millisecond})
+				return runner.NewDeterministicRunner(drv, ver, runner.Options{
+					SessionID:      cfg.SessionID,
+					SpecFile:       cfg.SpecFile,
+					Env:            cfg.Env,
+					AllowedDomains: cfg.AllowedDomains,
+					AuthStatePath:  cfg.AuthStatePath,
+					AuthMode:       cfg.AuthMode,
+					RetryBackoff:   time.Millisecond,
+				}), nil
+			},
+		}
+
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"run", "--env", "production", "--allowed-domains", "app.example.com", "--json", specPath}, &out, &errBuf, deps)
+		if code != ExitOK {
+			t.Fatalf("expected ExitOK (0), got %d (out=%s err=%s)", code, out.String(), errBuf.String())
+		}
+
+		var rep RunReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("decode RunReport: %v", err)
+		}
+		if !rep.AllPassed || len(rep.Results) != 1 || rep.Results[0].AuthStrategy != string(driver.AuthStrategyAuthLogin) {
+			t.Fatalf("expected AuthStrategy=auth_login, got %+v", rep)
+		}
+		if len(rep.Warnings) == 0 || !strings.Contains(strings.Join(rep.Warnings, "\n"), "SRS-005 auth parity") {
+			t.Fatalf("expected SRS-005 auth parity warning in RunReport.Warnings, got %v", rep.Warnings)
+		}
+		joinedCalls := make([]string, len(calls))
+		for i, c := range calls {
+			joinedCalls[i] = strings.Join(c, " ")
+			if strings.Contains(joinedCalls[i], "--state") {
+				t.Fatalf("must not invoke agent-browser with --state under --allowed-domains: %q", joinedCalls[i])
+			}
+		}
+		if !strings.Contains(strings.Join(joinedCalls, "\n"), "auth login customer-standard") {
+			t.Fatalf("expected auth login customer-standard call, got %v", joinedCalls)
+		}
+	})
+
+	t.Run("auth_state_without_authProfile_and_allowed_domains_returns_exit_2_policy_error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		specPath := writePolicyTestSpec(t, tmpDir, "auth_conflict.assay.json", spec.TestSpec{
+			SchemaVer: spec.SchemaVersionV1,
+			ID:        "tst_auth_conflict",
+			Title:     "Auth state conflict",
+			Driver:    "web",
+			Metadata:  &spec.Metadata{ReadOnlySafe: true},
+			Steps: []spec.Step{
+				{ID: "s1", Order: 1, Intent: "Open status", DriverTarget: "web", Action: "open", Input: &spec.StepInput{URL: "https://app.example.com/status"}},
+			},
+		})
+
+		deps := Dependencies{
+			RunnerFactory: func(cfg RunConfig) (runner.Runner, error) {
+				drv := driver.NewBrowserDriver(driver.WithCommandRunner(func(context.Context, string, []string, []string) (driver.CommandOutput, error) {
+					t.Fatal("driver must not be invoked on SRS-005 conflict")
+					return driver.CommandOutput{}, nil
+				}))
+				ver := verifier.NewHardVerifier(drv, verifier.HardOptions{PollTimeout: 20 * time.Millisecond})
+				return runner.NewDeterministicRunner(drv, ver, runner.Options{
+					SessionID:      cfg.SessionID,
+					SpecFile:       cfg.SpecFile,
+					Env:            cfg.Env,
+					AllowedDomains: cfg.AllowedDomains,
+					AuthStatePath:  cfg.AuthStatePath,
+					AuthMode:       cfg.AuthMode,
+					RetryBackoff:   time.Millisecond,
+				}), nil
+			},
+		}
+
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{
+			"run",
+			"--allowed-domains", "app.example.com",
+			"--auth-state", ".assay/state.json",
+			"--json",
+			specPath,
+		}, &out, &errBuf, deps)
+		if code != ExitConfigOrInfra {
+			t.Fatalf("expected ExitConfigOrInfra (%d), got %d (out=%s err=%s)", ExitConfigOrInfra, code, out.String(), errBuf.String())
+		}
+		if !strings.Contains(out.String(), driver.ErrCodeDriverPolicy) || !strings.Contains(out.String(), "authProfile") {
+			t.Fatalf("expected ASY-DRV-POLICY guidance mentioning authProfile, got %s", out.String())
+		}
+	})
+}

@@ -54,6 +54,8 @@
           "items": { "type": "string", "minLength": 1 }
         },
         "authProfile": { "type": "string" },
+        "authStatePath": { "type": "string" },
+        "authMode": { "type": "string", "enum": ["auto", "auth-login", "auth_login", "vault", "state"] },
         "appName": { "type": "string" },
         "desktopArgs": {
           "type": "array",

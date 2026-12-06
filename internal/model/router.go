@@ -191,6 +191,13 @@ func (r *RoleRouter) InvokeRole(ctx context.Context, req InvokeRequest) (res Inv
 	if len(schema) == 0 {
 		schema = RoleSchema(req.RoleID)
 	}
+	systemPrompt := strings.TrimSpace(req.System)
+	if len(schema) > 0 && !strings.Contains(systemPrompt, "Required JSON Schema:") {
+		if systemPrompt != "" {
+			systemPrompt += "\n\n"
+		}
+		systemPrompt += "Return ONLY a single raw JSON object (no markdown fences, no commentary). Required JSON Schema:\n" + string(schema)
+	}
 	maxTok := req.MaxTokens
 	if maxTok <= 0 || maxTok > r.budget.MaxTokensPerCall {
 		maxTok = r.budget.MaxTokensPerCall
@@ -205,7 +212,7 @@ func (r *RoleRouter) InvokeRole(ctx context.Context, req InvokeRequest) (res Inv
 	var lastErr error
 	for _, prov := range chain {
 		messages := []ChatMessage{
-			{Role: "system", Content: req.System},
+			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt, Images: validatedImages},
 		}
 
@@ -217,7 +224,7 @@ func (r *RoleRouter) InvokeRole(ctx context.Context, req InvokeRequest) (res Inv
 			}
 			pReq := RoleRequest{
 				RoleID:      req.RoleID,
-				System:      req.System,
+				System:      systemPrompt,
 				UserPrompt:  userPrompt,
 				Messages:    messages,
 				Images:      reqImages,

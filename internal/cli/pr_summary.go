@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/assay-qa/assay/internal/coverage"
+	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
 )
@@ -100,6 +103,28 @@ func RenderPRSummaryMarkdown(report RunReport, specsByPath map[string]*spec.Test
 			if res.Passed && res.FlakyPass {
 				fmt.Fprintf(&b, "- `%s`: `FLAKY_PASS` (recovered after %d retry(s))\n", sanitizeMarkdownCode(res.TestID), res.TestRetriesUsed)
 			}
+		}
+		b.WriteString("\n")
+	}
+
+	if previewRows := collectEvidencePreviewRows(report); len(previewRows) > 0 {
+		b.WriteString("### Contact-Sheet & Evidence Preview\n\n")
+		b.WriteString("| Test | Contact Sheet / Failure Capture | Video | Redaction | Evidence Artifact |\n")
+		b.WriteString("| --- | --- | --- | --- | --- |\n")
+		artifactCell := "—"
+		if art := strings.TrimSpace(opts.EvidenceArtifactName); art != "" {
+			artifactCell = fmt.Sprintf("`%s`", sanitizeMarkdownCode(art))
+		}
+		for _, row := range previewRows {
+			fmt.Fprintf(
+				&b,
+				"| `%s` | %s | %s | %s | %s |\n",
+				sanitizeMarkdownCode(row.testID),
+				row.previewCell,
+				row.videoCell,
+				row.redactionCell,
+				artifactCell,
+			)
 		}
 		b.WriteString("\n")
 	}
@@ -344,4 +369,79 @@ func truncateSingleLine(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen-3] + "..."
+}
+
+type evidencePreviewRow struct {
+	testID        string
+	previewCell   string
+	videoCell     string
+	redactionCell string
+}
+
+func loadManifestForPreview(manifestPath string) *evidence.Manifest {
+	trimmed := strings.TrimSpace(manifestPath)
+	if trimmed == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(trimmed)
+	if err != nil {
+		return nil
+	}
+	var m evidence.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	return &m
+}
+
+func collectEvidencePreviewRows(report RunReport) []evidencePreviewRow {
+	var rows []evidencePreviewRow
+	for _, res := range report.Results {
+		m := loadManifestForPreview(res.EvidenceManifestPath)
+		if m == nil {
+			continue
+		}
+		var screenshotPath string
+		for i := len(m.StepOffsets) - 1; i >= 0; i-- {
+			if strings.TrimSpace(m.StepOffsets[i].ScreenshotPath) != "" {
+				screenshotPath = strings.TrimSpace(m.StepOffsets[i].ScreenshotPath)
+				break
+			}
+		}
+		csPath := strings.TrimSpace(m.ContactSheetPath)
+		vidPath := strings.TrimSpace(m.VideoPath)
+		if csPath == "" && screenshotPath == "" && vidPath == "" {
+			continue
+		}
+
+		previewParts := make([]string, 0, 2)
+		if csPath != "" {
+			previewParts = append(previewParts, fmt.Sprintf("`%s`", sanitizeMarkdownCode(csPath)))
+		}
+		if screenshotPath != "" {
+			previewParts = append(previewParts, fmt.Sprintf("`%s`", sanitizeMarkdownCode(screenshotPath)))
+		}
+		previewCell := "—"
+		if len(previewParts) > 0 {
+			previewCell = strings.Join(previewParts, ", ")
+		}
+
+		videoCell := "—"
+		if vidPath != "" {
+			videoCell = fmt.Sprintf("`%s`", sanitizeMarkdownCode(vidPath))
+		}
+
+		redactionCell := fmt.Sprintf(
+			"%d headers, %d masks",
+			m.RedactionSummary.HARHeadersScrubbedCount,
+			m.RedactionSummary.ScreenshotBoxesMaskedCount,
+		)
+		rows = append(rows, evidencePreviewRow{
+			testID:        res.TestID,
+			previewCell:   previewCell,
+			videoCell:     videoCell,
+			redactionCell: redactionCell,
+		})
+	}
+	return rows
 }

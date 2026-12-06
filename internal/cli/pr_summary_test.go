@@ -307,6 +307,57 @@ func TestPRSummaryMarkdownAllPassedAndQuarantinedOnly(t *testing.T) {
 	})
 }
 
+func TestRenderPRSummaryIncludesContactSheetAndEvidencePreview(t *testing.T) {
+	tmpDir := t.TempDir()
+	manifestPath := filepath.Join(tmpDir, "evidence.manifest.json")
+	writeTestFile(t, manifestPath, `{
+  "schemaVersion": "evidence.manifest.v1",
+  "runId": "run_cs_1",
+  "testId": "tst_cs_01",
+  "videoPath": "video.webm",
+  "contactSheetPath": "contact-sheet.png",
+  "redactionSummary": {
+    "harHeadersScrubbedCount": 4,
+    "screenshotBoxesMaskedCount": 2,
+    "redactionVerified": true
+  },
+  "stepOffsets": [
+    {
+      "stepId": "step_3",
+      "videoOffsetMs": 820,
+      "screenshotPath": "steps/step_3/screenshot-fail.png"
+    }
+  ]
+}`)
+
+	report := RunReport{
+		TotalSpecs:  1,
+		PassedSpecs: 1,
+		Results: []runner.RunResult{
+			{
+				RunID:                "run_cs_1",
+				TestID:               "tst_cs_01",
+				Passed:               true,
+				EvidenceManifestPath: manifestPath,
+			},
+		},
+	}
+
+	md := RenderPRSummaryMarkdown(report, nil, PRSummaryOptions{
+		Env:                  "staging",
+		EvidenceArtifactName: "assay-evidence-pr-49",
+	})
+
+	for _, want := range []string{
+		"### Contact-Sheet & Evidence Preview",
+		"| `tst_cs_01` | `contact-sheet.png`, `steps/step_3/screenshot-fail.png` | `video.webm` | 4 headers, 2 masks | `assay-evidence-pr-49` |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("expected %q in rendered PR summary markdown:\n%s", want, md)
+		}
+	}
+}
+
 func TestActionYAMLContract(t *testing.T) {
 	actionPath := filepath.Join("..", "..", "action.yml")
 	raw, err := os.ReadFile(actionPath)

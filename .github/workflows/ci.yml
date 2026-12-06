@@ -36,8 +36,8 @@ jobs:
       - name: Build CLI binary
         run: go build -o assay ./cmd/assay
 
-      - name: Validate example test specs
-        run: ./assay validate examples/*.assay.json
+      - name: Validate example and hero starter test specs
+        run: ./assay validate examples/*.assay.json examples/templates/*/*.assay.json
 
   studio-ui:
     name: Studio SPA & Go Embed (${{ matrix.os }})

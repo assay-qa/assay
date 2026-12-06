@@ -87,7 +87,10 @@ make build
 ./bin/assay doctor
 
 # Validate test specs and model config against canonical JSON schemas
-./bin/assay validate assay.config.json examples/*.assay.json
+./bin/assay validate assay.config.json examples/*.assay.json examples/templates/*/*.assay.json
+
+# Or validate and execute the copy-paste GTM Hero Starter Suites end-to-end
+./scripts/smoke-templates.sh
 
 # Launch local Authoring Studio (SCR-01..SCR-05)
 ./bin/assay studio --base-url http://127.0.0.1:3000
@@ -143,6 +146,16 @@ make build
     triage-on-fail: 'true'
     post-pr-comment: 'true'
 ```
+
+### GTM Hero Starter Suites (`examples/templates/`)
+
+Ready-to-run starter templates (`BRD §6.1`) with an included local fixture server (`examples/templates/fixture-server.mjs`):
+
+- **Next.js Auth + Checkout:** [`examples/templates/nextjs-auth-checkout/auth-checkout.assay.json`](./examples/templates/nextjs-auth-checkout/auth-checkout.assay.json) — masked credentials (`isSecret: true`), analytics abort mocks, promo calculation, and checkout verification.
+- **Linear-Style Issue CRUD:** [`examples/templates/linear-crud/issue-crud.assay.json`](./examples/templates/linear-crud/issue-crud.assay.json) — issue creation (`POST` 201), state transition (`Todo -> In Progress`), and archive cleanup.
+- **Electron Desktop Export:** [`examples/templates/electron-desktop-export/desktop-export.assay.json`](./examples/templates/electron-desktop-export/desktop-export.assay.json) — hybrid Electron CDP + native OS Save sheet automation.
+
+Run the local smoke check across the templates via `./scripts/smoke-templates.sh`, or see [`examples/templates/README.md`](./examples/templates/README.md).
 
 ### CI Docker Image (`ghcr.io/assay-qa/assay-runner`)
 

@@ -1,0 +1,183 @@
+{
+  "$schema": "https://assay-qa.dev/schemas/assay.test.v1.json",
+  "schemaVersion": "assay.test.v1",
+  "id": "tpl_nextjs_auth_checkout",
+  "title": "Next.js App Router: Sign in with masked password, apply promo code, and complete checkout",
+  "driver": "web",
+  "metadata": {
+    "acRefs": ["TPL-NEXT#AC-1", "TPL-NEXT#AC-2"],
+    "tags": ["template", "nextjs", "auth", "checkout", "p0"],
+    "readOnlySafe": false,
+    "authoredBy": "assay-templates@assay-qa.dev"
+  },
+  "environment": {
+    "baseUrlVar": "BASE_URL",
+    "allowedDomains": ["127.0.0.1", "localhost"],
+    "networkMocks": [
+      {
+        "urlPattern": "**/analytics/**",
+        "mode": "abort",
+        "resourceTypes": ["script", "xhr", "fetch"]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "step_1",
+      "order": 1,
+      "intent": "Open the Next.js login page",
+      "driverTarget": "web",
+      "action": "open",
+      "input": { "url": "{{BASE_URL}}/login" },
+      "assertions": [
+        {
+          "id": "next_a1_url",
+          "mode": "hard",
+          "kind": "url_matches",
+          "expected": "**/login*",
+          "acClauseId": "TPL-NEXT#AC-1"
+        },
+        {
+          "id": "next_a1_con",
+          "mode": "hard",
+          "kind": "console_zero_errors",
+          "expected": true
+        }
+      ]
+    },
+    {
+      "id": "step_2",
+      "order": 2,
+      "intent": "Enter customer email into Email field",
+      "driverTarget": "web",
+      "action": "fill",
+      "target": {
+        "primary": { "by": "label", "value": "Email" },
+        "fallbacks": [
+          { "by": "testid", "value": "login-email" },
+          { "by": "placeholder", "value": "qa@example.dev" }
+        ]
+      },
+      "input": { "value": "qa@example.dev", "isSecret": false },
+      "assertions": []
+    },
+    {
+      "id": "step_3",
+      "order": 3,
+      "intent": "Enter masked password into Password field",
+      "driverTarget": "web",
+      "action": "fill",
+      "target": {
+        "primary": { "by": "label", "value": "Password" },
+        "fallbacks": [{ "by": "testid", "value": "login-password" }]
+      },
+      "input": { "value": "demo-pass-123", "isSecret": true },
+      "assertions": []
+    },
+    {
+      "id": "step_4",
+      "order": 4,
+      "intent": "Submit credentials to enter checkout",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Sign in", "exact": true },
+        "fallbacks": [{ "by": "testid", "value": "login-submit-btn" }]
+      },
+      "assertions": [
+        {
+          "id": "next_a4_url",
+          "mode": "hard",
+          "kind": "url_matches",
+          "expected": "**/checkout*",
+          "acClauseId": "TPL-NEXT#AC-1"
+        },
+        {
+          "id": "next_a4_total",
+          "mode": "hard",
+          "kind": "text_equals",
+          "target": { "primary": { "by": "testid", "value": "checkout-total" } },
+          "expected": "$49.00",
+          "acClauseId": "TPL-NEXT#AC-1"
+        }
+      ]
+    },
+    {
+      "id": "step_5",
+      "order": 5,
+      "intent": "Enter promo code LAUNCH20 at checkout",
+      "driverTarget": "web",
+      "action": "fill",
+      "target": {
+        "primary": { "by": "label", "value": "Promo code" },
+        "fallbacks": [{ "by": "testid", "value": "promo-input" }]
+      },
+      "input": { "value": "LAUNCH20", "isSecret": false },
+      "assertions": []
+    },
+    {
+      "id": "step_6",
+      "order": 6,
+      "intent": "Apply promo code and verify 20% discount",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Apply", "exact": true },
+        "fallbacks": [{ "by": "testid", "value": "apply-promo-btn" }]
+      },
+      "assertions": [
+        {
+          "id": "next_a6_net",
+          "mode": "hard",
+          "kind": "network_status",
+          "urlFilter": "/api/promo",
+          "method": "POST",
+          "expected": 200
+        },
+        {
+          "id": "next_a6_total",
+          "mode": "hard",
+          "kind": "text_equals",
+          "target": { "primary": { "by": "testid", "value": "checkout-total" } },
+          "expected": "$39.20",
+          "acClauseId": "TPL-NEXT#AC-2"
+        }
+      ]
+    },
+    {
+      "id": "step_7",
+      "order": 7,
+      "intent": "Complete order and verify confirmation receipt",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Complete Order", "exact": true },
+        "fallbacks": [{ "by": "testid", "value": "complete-order-btn" }]
+      },
+      "assertions": [
+        {
+          "id": "next_a7_url",
+          "mode": "hard",
+          "kind": "url_matches",
+          "expected": "**/orders/confirmed*",
+          "acClauseId": "TPL-NEXT#AC-2"
+        },
+        {
+          "id": "next_a7_confirm",
+          "mode": "hard",
+          "kind": "text_contains",
+          "target": { "primary": { "by": "testid", "value": "order-confirmation" } },
+          "expected": "Order confirmed",
+          "acClauseId": "TPL-NEXT#AC-2"
+        },
+        {
+          "id": "next_a7_con",
+          "mode": "hard",
+          "kind": "console_zero_errors",
+          "expected": true
+        }
+      ]
+    }
+  ],
+  "budget": { "maxStepRetries": 2, "timeoutMs": 20000 }
+}

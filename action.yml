@@ -62,6 +62,10 @@ inputs:
     description: 'Optional workflow artifact name for uploaded Evidence Bundles'
     required: false
     default: ''
+  flake-store:
+    description: 'Optional rolling FlakeRecord JSON store path (passed to --flake-store)'
+    required: false
+    default: ''
 
 outputs:
   status:
@@ -119,6 +123,7 @@ runs:
         INPUT_ACTION_POLICY: ${{ inputs.action-policy }}
         INPUT_RETRIES: ${{ inputs.retries }}
         INPUT_EVIDENCE_ARTIFACT_NAME: ${{ inputs.evidence-artifact-name }}
+        INPUT_FLAKE_STORE: ${{ inputs.flake-store }}
       run: |
         set -euo pipefail
 
@@ -178,6 +183,9 @@ runs:
         fi
         if [[ -n "${INPUT_CONFIG}" ]]; then
           CMD+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ -n "${INPUT_FLAKE_STORE}" ]]; then
+          CMD+=(--flake-store "${INPUT_FLAKE_STORE}")
         fi
         if [[ "${INPUT_ALLOW_QUARANTINED_PASS}" == "true" ]]; then
           CMD+=(--allow-quarantined-pass)

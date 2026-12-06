@@ -1,0 +1,27 @@
+{
+  "stories": [
+    {
+      "key": "TPL-NEXT",
+      "title": "Next.js App Router Auth & Checkout Template",
+      "acceptanceCriteria": [
+        "TPL-NEXT#AC-1: User signs in with masked credentials and lands on seeded /checkout summary ($49.00)",
+        "TPL-NEXT#AC-2: Applying LAUNCH20 discounts total to $39.20 and completes order confirmation cleanly"
+      ]
+    },
+    {
+      "key": "TPL-CRUD",
+      "title": "Linear-Style Issue CRUD Template",
+      "acceptanceCriteria": [
+        "TPL-CRUD#AC-1: User creates a new issue and sees it in Todo state on the board",
+        "TPL-CRUD#AC-2: User transitions issue to In Progress and archives back to 0 active"
+      ]
+    },
+    {
+      "key": "TPL-DESK",
+      "title": "Electron Desktop Native Export Template",
+      "acceptanceCriteria": [
+        "TPL-DESK#AC-1: Electron webview export triggers native Save sheet and emits OS export notification"
+      ]
+    }
+  ]
+}

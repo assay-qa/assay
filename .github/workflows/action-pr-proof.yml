@@ -1,0 +1,160 @@
+name: Assay Action PR Proof
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  action-pr-proof:
+    name: Verify assay-qa/action@v1 (Summary, Contact Sheet, Evidence & Exit Code 3)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install agent-browser, Chromium & ffmpeg
+        run: |
+          npm install -g agent-browser@0.20.4
+          agent-browser install --with-deps
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Start local GTM templates fixture server
+        run: |
+          PORT=18888 nohup node examples/templates/fixture-server.mjs >/tmp/assay-pr-fixture.log 2>&1 </dev/null &
+          echo $! > /tmp/assay-pr-fixture.pid
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18888/health >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 0.25
+          done
+          cat /tmp/assay-pr-fixture.log >&2 || true
+          exit 1
+
+      - name: Run hero starter suites via assay-qa/action@v1 (green run + PR summary)
+        id: hero-run
+        uses: ./
+        with:
+          suite: 'examples/templates/nextjs-auth-checkout/auth-checkout.assay.json examples/templates/linear-crud/issue-crud.assay.json'
+          env: 'staging'
+          base-url: 'http://127.0.0.1:18888'
+          ac-file: 'examples/templates/ac-checklist.json'
+          parallel: '1'
+          post-pr-comment: 'true'
+          evidence-artifact-name: 'assay-pr-hero-evidence'
+
+      - name: Assert green hero template outputs
+        shell: bash
+        run: |
+          test "${{ steps.hero-run.outputs.status }}" = "passed"
+          test "${{ steps.hero-run.outputs.pass-count }}" = "2"
+          test "${{ steps.hero-run.outputs.fail-count }}" = "0"
+
+      - name: Prepare quarantined failure fixture for exit code 3 + Contact-Sheet proof
+        shell: bash
+        run: |
+          mkdir -p /tmp/assay-pr-proof
+          cat > /tmp/assay-pr-proof/quarantined-demo.assay.json <<'EOF'
+          {
+            "$schema": "https://assay-qa.dev/schemas/assay.test.v1.json",
+            "schemaVersion": "assay.test.v1",
+            "id": "tst_quarantine_demo",
+            "title": "Quarantined flaky banner check for PR quarantine proof",
+            "driver": "web",
+            "metadata": {
+              "acRefs": ["TPL-QUAR#AC-1"],
+              "tags": ["quarantine-demo"],
+              "readOnlySafe": true,
+              "authoredBy": "ci@assay-qa.dev"
+            },
+            "environment": {
+              "baseUrlVar": "BASE_URL",
+              "allowedDomains": ["127.0.0.1"]
+            },
+            "steps": [
+              {
+                "id": "step_1",
+                "order": 1,
+                "intent": "Open quarantined banner route and check drifted heading",
+                "driverTarget": "web",
+                "action": "open",
+                "input": { "url": "{{BASE_URL}}/flaky-quarantine" },
+                "assertions": [
+                  {
+                    "id": "quar_a1",
+                    "mode": "hard",
+                    "kind": "text_equals",
+                    "target": { "primary": { "by": "testid", "value": "quarantine-banner" } },
+                    "expected": "New Migrated Heading"
+                  }
+                ]
+              }
+            ],
+            "budget": { "maxStepRetries": 1, "timeoutMs": 15000 }
+          }
+          EOF
+
+          cat > /tmp/assay-pr-proof/flakes.json <<'EOF'
+          {
+            "tst_quarantine_demo": {
+              "testId": "tst_quarantine_demo",
+              "windowSize": 20,
+              "totalRuns": 10,
+              "flips": 3,
+              "flakyPasses": 3,
+              "consecutiveFlakyPasses": 0,
+              "flakeScore": 45.0,
+              "status": "QUARANTINED",
+              "quarantined": true,
+              "updatedAt": "2026-12-06T09:00:00Z"
+            }
+          }
+          EOF
+
+      - name: Run quarantined failure + sticky PR comment update (exit code 3 -> status=quarantined)
+        id: quarantine-run
+        uses: ./
+        with:
+          suite: 'examples/templates/nextjs-auth-checkout/auth-checkout.assay.json examples/templates/linear-crud/issue-crud.assay.json /tmp/assay-pr-proof/quarantined-demo.assay.json'
+          env: 'staging'
+          base-url: 'http://127.0.0.1:18888'
+          ac-file: 'examples/templates/ac-checklist.json'
+          flake-store: '/tmp/assay-pr-proof/flakes.json'
+          allow-quarantined-pass: 'true'
+          triage-on-fail: 'true'
+          parallel: '1'
+          post-pr-comment: 'true'
+          evidence-artifact-name: 'assay-pr-quarantine-evidence'
+
+      - name: Assert quarantined exit code 3 behavior
+        shell: bash
+        run: |
+          test "${{ steps.quarantine-run.outputs.status }}" = "quarantined"
+          test "${{ steps.quarantine-run.outputs.pass-count }}" = "2"
+          test "${{ steps.quarantine-run.outputs.fail-count }}" = "1"
+          test "${{ steps.quarantine-run.outputs.evidence-artifact-name }}" = "assay-pr-quarantine-evidence"
+
+      - name: Stop local fixture server
+        if: always()
+        run: |
+          if [[ -f /tmp/assay-pr-fixture.pid ]]; then
+            kill "$(cat /tmp/assay-pr-fixture.pid)" >/dev/null 2>&1 || true
+          fi

@@ -58,19 +58,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN npm install -g agent-browser \
     && agent-browser install --with-deps \
-    && npm cache clean --force
+    && npm cache clean --force \
+    && mkdir -p /usr/share/licenses/assay/upstream \
+    && find /usr/local/lib/node_modules/agent-browser -maxdepth 5 -type f \
+       \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'THIRD_PARTY*' \) \
+       -exec sh -c 'for f; do rel="${f#/usr/local/lib/node_modules/}"; dest="/usr/share/licenses/assay/upstream/${rel}"; mkdir -p "$(dirname "$dest")"; cp "$f" "$dest"; done' _ {} +
 
 COPY --from=go-builder /out/assay /usr/local/bin/assay
 COPY LICENSE /usr/share/licenses/assay/LICENSE
 COPY NOTICE /usr/share/licenses/assay/NOTICE
+COPY THIRD_PARTY_NOTICES.md /usr/share/licenses/assay/THIRD_PARTY_NOTICES.md
 
 RUN useradd --create-home --shell /bin/bash assay \
-    && mkdir -p /workspace \
-    && chown -R assay:assay /workspace /ms-playwright
+    && mkdir -p /workspace /ms-playwright /home/assay/.cache \
+    && if [ -d /root/.cache ]; then cp -a /root/.cache/. /home/assay/.cache/; fi \
+    && if [ -d /root/.agent-browser ]; then cp -a /root/.agent-browser /home/assay/.agent-browser; fi \
+    && chown -R assay:assay /workspace /ms-playwright /home/assay
 
 USER assay
 WORKDIR /workspace
 
-EXPOSE 8420
+EXPOSE 4900
 ENTRYPOINT ["assay"]
 CMD ["--help"]

@@ -39,6 +39,30 @@ flowchart LR
 
 ## Quickstart
 
+### Installation
+
+**Quick-install script (macOS & Linux):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/assay-qa/assay/main/scripts/install.sh | sh
+```
+
+Optional environment variables: `ASSAY_VERSION=v0.1.0` and `ASSAY_INSTALL_DIR=/usr/local/bin`.
+
+**Homebrew (macOS & Linux):**
+
+```bash
+brew install assay-qa/tap/assay
+```
+
+**Container (`ghcr.io/assay-qa/assay-runner`):**
+
+```bash
+docker run --rm ghcr.io/assay-qa/assay-runner:latest doctor
+```
+
+**Build from source:**
+
 ### Prerequisites
 
 - **Go 1.27+** (or prebuilt static release binary from GitHub Releases)
@@ -66,7 +90,7 @@ make build
 ./bin/assay validate assay.config.json examples/*.assay.json
 
 # Launch local Authoring Studio (SCR-01..SCR-05)
-./bin/assay studio --url http://127.0.0.1:3000
+./bin/assay studio --base-url http://127.0.0.1:3000
 
 # Draft specs from Acceptance Criteria (ROLE-01/ROLE-02) or explore routes (PRD-021)
 ./bin/assay generate --ac-file docs/ac.md --url http://127.0.0.1:3000 --config assay.config.json
@@ -169,6 +193,7 @@ assay/
 - [Architecture & Module Map](./docs/architecture.md)
 - [Test Spec DSL (`assay.test.v1`, `assay.config.v1`) & Error Taxonomy](./docs/spec-dsl.md)
 - [Architecture Decision Records (`ADR-001`..`ADR-011`)](./docs/adr/README.md)
+- [Changelog](./CHANGELOG.md)
 - [Contributing Guide](./CONTRIBUTING.md)
 - [Security Policy](./SECURITY.md)
 
@@ -176,4 +201,4 @@ assay/
 
 ## License & Upstream Attribution
 
-Assay is licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) for attribution notices covering upstream dependencies (`agent-browser`, `agent-desktop`, and vendored `axe-core`) when building container images or redistributable bundles.
+Assay is licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for attribution notices covering upstream dependencies (`agent-browser`, `agent-desktop`, and vendored `axe-core`) when building container images or redistributable bundles.

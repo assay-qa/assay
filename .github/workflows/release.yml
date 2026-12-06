@@ -55,6 +55,59 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Verify GoReleaser archives, checksums, embedded Studio & installer smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f dist/checksums.txt
+          (cd dist && sha256sum -c checksums.txt)
+
+          for pattern in \
+            "dist/assay_*_macos_arm64.tar.gz" \
+            "dist/assay_*_macos_amd64.tar.gz" \
+            "dist/assay_*_linux_amd64.tar.gz" \
+            "dist/assay_*_linux_arm64.tar.gz" \
+            "dist/assay_*_windows_amd64.zip"; do
+            matches=( $pattern )
+            test "${#matches[@]}" -eq 1
+            test -f "${matches[0]}"
+          done
+
+          for tgz in dist/assay_*.tar.gz; do
+            listing="$(tar -tzf "$tgz")"
+            for required in LICENSE NOTICE THIRD_PARTY_NOTICES.md CHANGELOG.md README.md assay; do
+              grep -qx "$required" <<<"$listing"
+            done
+          done
+
+          for zipf in dist/assay_*.zip; do
+            listing="$(unzip -Z1 "$zipf")"
+            for required in LICENSE NOTICE THIRD_PARTY_NOTICES.md CHANGELOG.md README.md assay.exe; do
+              grep -qx "$required" <<<"$listing"
+            done
+          done
+
+          ./scripts/install.sh --from-dir dist --install-dir /tmp/assay-smoke-bin
+          VER_JSON="$(/tmp/assay-smoke-bin/assay version --json)"
+          echo "$VER_JSON"
+          node -e '
+            const v = JSON.parse(process.argv[1]);
+            if (!v.version || v.version === "0.1.0-dev") throw new Error("unexpected version: " + v.version);
+            if (!v.commit || v.commit === "none") throw new Error("unexpected commit: " + v.commit);
+            if (!v.date || v.date === "unknown") throw new Error("unexpected date: " + v.date);
+          ' "$VER_JSON"
+
+          /tmp/assay-smoke-bin/assay studio --port 14900 >/tmp/assay-studio.log 2>&1 &
+          STUDIO_PID=$!
+          trap 'kill "$STUDIO_PID" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:14900/ >/tmp/studio-index.html 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          grep -q "<script" /tmp/studio-index.html
+
   docker-runner:
     name: Multi-Arch assay-runner Image
     runs-on: ubuntu-latest
@@ -101,3 +154,54 @@ jobs:
             BUILD_DATE=${{ github.event.head_commit.timestamp }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build native linux/amd64 image for smoke tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: assay-runner:smoke
+          build-args: |
+            VERSION=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+          cache-from: type=gha
+
+      - name: Container smoke tests & UNV-01 license audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER_JSON="$(docker run --rm assay-runner:smoke version --json)"
+          echo "$VER_JSON"
+          node -e '
+            const v = JSON.parse(process.argv[1]);
+            if (!v.version || v.version === "0.1.0-dev") throw new Error("unexpected version: " + v.version);
+            if (!v.commit || v.commit === "none") throw new Error("unexpected commit: " + v.commit);
+          ' "$VER_JSON"
+
+          docker run --rm --entrypoint sh assay-runner:smoke -c '
+            set -eu
+            ls -la /usr/share/licenses/assay
+            test -f /usr/share/licenses/assay/LICENSE
+            test -f /usr/share/licenses/assay/NOTICE
+            test -f /usr/share/licenses/assay/THIRD_PARTY_NOTICES.md
+            grep -qi "axe-core" /usr/share/licenses/assay/NOTICE /usr/share/licenses/assay/THIRD_PARTY_NOTICES.md
+            grep -qi "MPL-2.0" /usr/share/licenses/assay/THIRD_PARTY_NOTICES.md
+          '
+
+          DOCTOR_JSON="$(docker run --rm assay-runner:smoke doctor --json)"
+          echo "$DOCTOR_JSON"
+          node -e '
+            const d = JSON.parse(process.argv[1]);
+            if (!d.ready) throw new Error("assay doctor reported ready=false");
+          ' "$DOCTOR_JSON"
+
+          docker run --rm -v "$PWD/examples:/workspace/examples:ro" assay-runner:smoke validate \
+            /workspace/examples/web-checkout-promo.assay.json \
+            /workspace/examples/desktop-settings-persistence.assay.json \
+            /workspace/examples/hybrid-electron-export.assay.json \
+            /workspace/examples/production-readonly-smoke.assay.json
+
+          docker run --rm --ipc=host -v "$PWD/scripts/smoke-container.sh:/tmp/smoke-container.sh:ro" --entrypoint sh assay-runner:smoke /tmp/smoke-container.sh

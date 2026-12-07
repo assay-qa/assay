@@ -341,6 +341,7 @@ export interface GenerateRequest {
   draftOnly?: boolean;
   savePath?: string;
   images?: ImageAttachment[];
+  figmaUrls?: string[];
   allowManualTakeover?: boolean;
 }
 
@@ -413,6 +414,19 @@ export interface ExploreResponse {
   blockedActions?: string[];
   warnings?: string[];
   costUsd: number;
+}
+
+export interface HealPRResult {
+  created: boolean;
+  dryRun: boolean;
+  repo: string;
+  baseBranch: string;
+  branchName: string;
+  commitSha?: string;
+  prNumber?: number;
+  prUrl?: string;
+  title: string;
+  body: string;
 }
 
 export interface BugFilingRequest {

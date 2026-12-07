@@ -51,6 +51,8 @@ type Dependencies struct {
 	BugHTTPClient       *http.Client
 	SlackHTTPClient     *http.Client
 	TelemetryHTTPClient *http.Client
+	FigmaHTTPClient     *http.Client
+	GitHubHTTPClient    *http.Client
 	SnapshotSource      generate.SnapshotSource
 }
 

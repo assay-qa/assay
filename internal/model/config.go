@@ -47,6 +47,28 @@ type Config struct {
 	Providers     map[string]ProviderConfig  `json:"providers"`
 	Roles         map[RoleID]RoleRouteConfig `json:"roles"`
 	Budget        BudgetConfig               `json:"budget"`
+	Integrations  *IntegrationsConfig        `json:"integrations,omitempty"`
+}
+
+// IntegrationsConfig configures optional external integrations (Figma, GitHub PR creation) in assay.config.json.
+type IntegrationsConfig struct {
+	Figma  *FigmaIntegrationConfig  `json:"figma,omitempty"`
+	GitHub *GitHubIntegrationConfig `json:"github,omitempty"`
+}
+
+// FigmaIntegrationConfig configures Figma REST API design imports.
+type FigmaIntegrationConfig struct {
+	APIBaseURL string  `json:"apiBaseUrl,omitempty"`
+	TokenEnv   string  `json:"tokenEnv,omitempty"`
+	Scale      float64 `json:"scale,omitempty"`
+}
+
+// GitHubIntegrationConfig configures 1-click GitHub Heal PR creation.
+type GitHubIntegrationConfig struct {
+	APIBaseURL string `json:"apiBaseUrl,omitempty"`
+	TokenEnv   string `json:"tokenEnv,omitempty"`
+	Repo       string `json:"repo,omitempty"`
+	BaseBranch string `json:"baseBranch,omitempty"`
 }
 
 // ProviderConfig defines one named model backend entry in `assay.config.json`.
@@ -126,6 +148,7 @@ func ValidateConfigBytes(data []byte) (*Config, []ConfigValidationError) {
 		"providers":     true,
 		"roles":         true,
 		"budget":        true,
+		"integrations":  true,
 	}
 	for _, k := range sortedRawKeys(rawRoot) {
 		if !allowedRoot[k] {
@@ -231,6 +254,51 @@ func ValidateConfigBytes(data []byte) (*Config, []ConfigValidationError) {
 					errs = append(errs, ConfigValidationError{
 						Path:    "/budget/" + bk,
 						Message: fmt.Sprintf("unknown budget field %q", bk),
+					})
+				}
+			}
+		}
+	}
+
+	if rawInt, ok := rawRoot["integrations"]; ok {
+		var iObj map[string]json.RawMessage
+		if err := json.Unmarshal(rawInt, &iObj); err != nil || iObj == nil {
+			errs = append(errs, ConfigValidationError{Path: "/integrations", Message: "integrations must be a JSON object"})
+		} else {
+			for _, ik := range sortedRawKeys(iObj) {
+				switch ik {
+				case "figma":
+					var fObj map[string]json.RawMessage
+					if err := json.Unmarshal(iObj[ik], &fObj); err != nil || fObj == nil {
+						errs = append(errs, ConfigValidationError{Path: "/integrations/figma", Message: "figma must be a JSON object"})
+						continue
+					}
+					for _, fk := range sortedRawKeys(fObj) {
+						if fk != "apiBaseUrl" && fk != "tokenEnv" && fk != "scale" {
+							errs = append(errs, ConfigValidationError{
+								Path:    "/integrations/figma/" + fk,
+								Message: fmt.Sprintf("unknown figma field %q", fk),
+							})
+						}
+					}
+				case "github":
+					var gObj map[string]json.RawMessage
+					if err := json.Unmarshal(iObj[ik], &gObj); err != nil || gObj == nil {
+						errs = append(errs, ConfigValidationError{Path: "/integrations/github", Message: "github must be a JSON object"})
+						continue
+					}
+					for _, gk := range sortedRawKeys(gObj) {
+						if gk != "apiBaseUrl" && gk != "tokenEnv" && gk != "repo" && gk != "baseBranch" {
+							errs = append(errs, ConfigValidationError{
+								Path:    "/integrations/github/" + gk,
+								Message: fmt.Sprintf("unknown github field %q", gk),
+							})
+						}
+					}
+				default:
+					errs = append(errs, ConfigValidationError{
+						Path:    "/integrations/" + ik,
+						Message: fmt.Sprintf("unknown integration field %q", ik),
 					})
 				}
 			}
@@ -394,6 +462,46 @@ func ValidateConfig(cfg *Config) []ConfigValidationError {
 	}
 	if cfg.Budget.MaxTokensPerCall < 0 {
 		errs = append(errs, ConfigValidationError{Path: "/budget/maxTokensPerCall", Message: "maxTokensPerCall must be >= 0"})
+	}
+
+	if cfg.Integrations != nil {
+		if cfg.Integrations.Figma != nil {
+			if rawBase := strings.TrimSpace(cfg.Integrations.Figma.APIBaseURL); rawBase != "" {
+				u, uErr := url.Parse(rawBase)
+				if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/integrations/figma/apiBaseUrl",
+						Message: fmt.Sprintf("invalid apiBaseUrl %q: expected http:// or https:// URL", cfg.Integrations.Figma.APIBaseURL),
+					})
+				}
+			}
+			if cfg.Integrations.Figma.Scale != 0 && (cfg.Integrations.Figma.Scale < 1 || cfg.Integrations.Figma.Scale > 4) {
+				errs = append(errs, ConfigValidationError{
+					Path:    "/integrations/figma/scale",
+					Message: "scale must be between 1 and 4",
+				})
+			}
+		}
+		if cfg.Integrations.GitHub != nil {
+			if rawBase := strings.TrimSpace(cfg.Integrations.GitHub.APIBaseURL); rawBase != "" {
+				u, uErr := url.Parse(rawBase)
+				if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/integrations/github/apiBaseUrl",
+						Message: fmt.Sprintf("invalid apiBaseUrl %q: expected http:// or https:// URL", cfg.Integrations.GitHub.APIBaseURL),
+					})
+				}
+			}
+			if repo := strings.TrimSpace(cfg.Integrations.GitHub.Repo); repo != "" {
+				parts := strings.Split(repo, "/")
+				if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/integrations/github/repo",
+						Message: fmt.Sprintf("invalid repo %q: expected owner/repo", cfg.Integrations.GitHub.Repo),
+					})
+				}
+			}
+		}
 	}
 
 	return errs

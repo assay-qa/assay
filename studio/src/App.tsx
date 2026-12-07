@@ -324,17 +324,21 @@ export function App({ wsFactory }: AppProps = {}) {
     decision: 'APPROVE' | 'REJECT',
     role: ApproverRole,
     comment: string,
+    options?: { openPr?: boolean },
   ) => {
     setModalBusy(true);
     setModalError(null);
     try {
-      const res = await decideApproval(approvalId, { decision, role, comment });
+      const res = await decideApproval(approvalId, { decision, role, comment, openPr: options?.openPr });
       setApprovals((prev) => prev.map((item) => (item.id === approvalId ? res.approval : item)));
       setActiveApproval(null);
+      const prSummary = res.pr?.prUrl
+        ? ` Opened GitHub PR #${res.pr.prNumber ?? ''}: ${res.pr.prUrl}`
+        : '';
       setNotice({
         kind: 'success',
         text: res.applied
-          ? `Dry-Run replay passed ($0 LLM); committed patch to ${res.approval.draft.specFile}.`
+          ? `Dry-Run replay passed ($0 LLM); committed patch to ${res.approval.draft.specFile}.${prSummary}`
           : `Proposal ${approvalId} marked ${decision}.`,
       });
       await handleSelectSpecPath(specPath);

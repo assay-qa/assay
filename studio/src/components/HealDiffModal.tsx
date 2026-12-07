@@ -8,7 +8,13 @@ interface HealDiffModalProps {
   busy: boolean;
   errorMessage?: string | null;
   onClose: () => void;
-  onDecide: (approvalId: string, decision: 'APPROVE' | 'REJECT', role: ApproverRole, comment: string) => Promise<void>;
+  onDecide: (
+    approvalId: string,
+    decision: 'APPROVE' | 'REJECT',
+    role: ApproverRole,
+    comment: string,
+    options?: { openPr?: boolean },
+  ) => Promise<void>;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -222,6 +228,14 @@ export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: H
               onClick={() => void onDecide(item.id, 'REJECT', role, comment || 'Rejected in Studio')}
             >
               Reject &amp; Mark Bug
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy || analystBlockedOnExpectation}
+              onClick={() => void onDecide(item.id, 'APPROVE', role, comment, { openPr: true })}
+            >
+              {busy ? 'Opening GitHub PR...' : 'Approve & Open GitHub PR'}
             </button>
             <button
               type="button"

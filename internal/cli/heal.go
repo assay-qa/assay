@@ -7,12 +7,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/assay-qa/assay/internal/heal"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/spec"
@@ -34,11 +37,12 @@ type RunBundleMeta struct {
 
 // HealBundleResult captures the self-heal proposal, dry-run verdict, and approval/commit outcome for one bundle.
 type HealBundleResult struct {
-	BundleDir string         `json:"bundleDir"`
-	Draft     heal.HealDraft `json:"draft"`
-	Applied   bool           `json:"applied"`
-	ErrorCode string         `json:"errorCode,omitempty"`
-	Error     string         `json:"error,omitempty"`
+	BundleDir string                     `json:"bundleDir"`
+	Draft     heal.HealDraft             `json:"draft"`
+	Applied   bool                       `json:"applied"`
+	PR        *integrations.HealPRResult `json:"pr,omitempty"`
+	ErrorCode string                     `json:"errorCode,omitempty"`
+	Error     string                     `json:"error,omitempty"`
 }
 
 // HealCLIReport aggregates `assay heal` results across one or more Evidence Bundles.
@@ -60,13 +64,17 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	reason := fs.String("reason", "", "Optional audit reason recorded on approval")
 	headed := fs.Bool("headed", false, "Run Dry-Run replay browser in headed mode")
 	timeoutMS := fs.Int("timeout", 25000, "Default per-step timeout in milliseconds for Dry-Run replay")
+	openPR := fs.Bool("open-pr", false, "Open a 1-click GitHub Pull Request after ADR-007 approval and passing $0-LLM Dry-Run")
+	prDryRun := fs.Bool("pr-dry-run", false, "Preview GitHub Heal PR branch, title, and Markdown body without calling GitHub API")
+	repoSlug := fs.String("repo", "", "Target GitHub repository owner/repo for --open-pr (defaults to env/git remote)")
+	baseBranch := fs.String("base-branch", "", "Base branch for --open-pr (defaults to env or main)")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "Usage: assay heal [--evidence-dir <dir>] [--spec <path>] [--base-url <url>] [--config <path>] [--dry-run] [--apply-approved] [--approver analyst|lead] [--reason <text>] [--headed] [--timeout <ms>] [--json] <run-id-or-bundle-dir>")
+		fmt.Fprintln(stderr, "Usage: assay heal [--evidence-dir <dir>] [--spec <path>] [--base-url <url>] [--config <path>] [--dry-run] [--apply-approved] [--approver analyst|lead] [--reason <text>] [--headed] [--timeout <ms>] [--open-pr] [--pr-dry-run] [--repo <owner/repo>] [--base-branch <branch>] [--json] <run-id-or-bundle-dir>")
 		return ExitConfigOrInfra
 	}
 	target := strings.TrimSpace(fs.Arg(0))
@@ -77,14 +85,23 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		return ExitConfigOrInfra
 	}
 
+	var loadedCfg *model.Config
 	var sharedRouter *model.RoleRouter
-	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil) {
-		built, bErr := buildRouterFromConfigPath(*configPath)
-		if bErr != nil {
-			fmt.Fprintf(stderr, "heal: %v\n", bErr)
+	if strings.TrimSpace(*configPath) != "" {
+		cfg, cErr := model.LoadConfig(strings.TrimSpace(*configPath))
+		if cErr != nil {
+			fmt.Fprintf(stderr, "heal: %v\n", cErr)
 			return ExitConfigOrInfra
 		}
-		sharedRouter = built
+		loadedCfg = cfg
+		if deps.TriageRouter == nil || deps.HealRouter == nil {
+			built, bErr := model.BuildRouterFromConfig(cfg)
+			if bErr != nil {
+				fmt.Fprintf(stderr, "heal: %v\n", bErr)
+				return ExitConfigOrInfra
+			}
+			sharedRouter = built
+		}
 	}
 	triageRouter := deps.TriageRouter
 	if triageRouter == nil {
@@ -302,6 +319,70 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			} else {
 				curDraft.Status = heal.StatusApplied
 				resEntry.Applied = true
+				if *openPR || *prDryRun {
+					patchedJSON, readErr := os.ReadFile(specPath)
+					if readErr != nil {
+						resEntry.ErrorCode = integrations.ErrCodeGitHubPR
+						resEntry.Error = fmt.Sprintf("read applied spec for PR: %v", readErr)
+						escalate(ExitConfigOrInfra)
+					} else {
+						prRes, prErr := openHealPullRequest(curDraft, patchedJSON, specPath, dir, *approver, *reason, *repoSlug, *baseBranch, *prDryRun, loadedCfg, deps.GitHubHTTPClient)
+						if prErr != nil {
+							applyPRFailure(&resEntry, escalate, prErr)
+						} else {
+							resEntry.PR = &prRes
+						}
+					}
+				}
+			}
+		} else if *openPR || *prDryRun {
+			patchedSpec, patchedJSON, diff, patchErr := heal.ApplyJSONPatchToSpec(origSpec, curDraft.Proposal.JSONPatchOps, filepath.Base(specPath))
+			if patchErr != nil {
+				resEntry.Error = patchErr.Error()
+				escalate(ExitConfigOrInfra)
+			} else {
+				curDraft.UnifiedDiff = diff
+				risk := heal.ClassifyPatchRisk(curDraft.Proposal.JSONPatchOps, curDraft.Proposal.PatchType, origSpec, patchedSpec)
+				decision := heal.EvaluateApproval(*approver, risk, *reason)
+				curDraft.Risk = &risk
+				curDraft.Approval = &decision
+				curDraft.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				if !decision.Approved {
+					curDraft.Status = heal.StatusRejected
+					resEntry.ErrorCode = decision.ErrorCode
+					resEntry.Error = decision.Reason
+					escalate(ExitConfigOrInfra)
+				} else {
+					r, rErr := buildHealDryRunRunner(deps, factory, origSpec.Driver, RunConfig{
+						Driver:    origSpec.Driver,
+						BaseURL:   baseURL,
+						Headed:    *headed,
+						Timeout:   stepTimeout,
+						SessionID: fmt.Sprintf("assay_heal_pr_%d_%d", time.Now().UnixNano(), idx+1),
+						SpecFile:  specPath,
+					})
+					if rErr != nil {
+						fmt.Fprintf(stderr, "heal: construct dry-run runner: %v\n", rErr)
+						return ExitConfigOrInfra
+					}
+					dryRes, dryErr := heal.DryRunReplay(context.Background(), patchedSpec, r)
+					curDraft.DryRun = &dryRes
+					curDraft.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+					if dryErr != nil {
+						curDraft.Status = heal.StatusDryRunFailed
+						resEntry.ErrorCode = heal.ErrCodeDryRunFailed
+						resEntry.Error = dryErr.Error()
+						escalate(ExitTestFail)
+					} else {
+						curDraft.Status = heal.StatusDryRunPassed
+						prRes, prErr := openHealPullRequest(curDraft, patchedJSON, specPath, dir, *approver, *reason, *repoSlug, *baseBranch, *prDryRun, loadedCfg, deps.GitHubHTTPClient)
+						if prErr != nil {
+							applyPRFailure(&resEntry, escalate, prErr)
+						} else {
+							resEntry.PR = &prRes
+						}
+					}
+				}
 			}
 		} else if *dryRun {
 			patchedSpec, _, diff, patchErr := heal.ApplyJSONPatchToSpec(origSpec, curDraft.Proposal.JSONPatchOps, filepath.Base(specPath))
@@ -356,6 +437,9 @@ func runHeal(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		fmt.Fprintf(outW, "HEAL %s/%s status=%s applied=%t\n", r.Draft.RunID, r.Draft.TestID, r.Draft.Status, r.Applied)
 		if r.Draft.Risk != nil {
 			fmt.Fprintf(outW, "  patchType=%s requiredApprover=%s\n", r.Draft.Risk.EffectivePatchType, r.Draft.Risk.RequiredRole)
+		}
+		if r.PR != nil {
+			fmt.Fprintf(stdout, "  pr repo=%s branch=%s dryRun=%t url=%s\n", r.PR.Repo, r.PR.BranchName, r.PR.DryRun, r.PR.PRURL)
 		}
 		if r.Error != "" {
 			fmt.Fprintf(outW, "  error [%s]: %s\n", r.ErrorCode, r.Error)
@@ -436,4 +520,89 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func openHealPullRequest(
+	draft heal.HealDraft,
+	patchedJSON []byte,
+	specPath string,
+	bundleDir string,
+	approverRole string,
+	auditReason string,
+	repoOverride string,
+	baseBranchOverride string,
+	dryRun bool,
+	loadedCfg *model.Config,
+	httpClient *http.Client,
+) (integrations.HealPRResult, error) {
+	specDir := filepath.Dir(specPath)
+	ghCfg := integrations.LoadGitHubPRConfigFromEnv(specDir, "")
+	if loadedCfg != nil && loadedCfg.Integrations != nil {
+		ghCfg = integrations.MergeGitHubIntegration(ghCfg, loadedCfg.Integrations.GitHub)
+	}
+	if strings.TrimSpace(repoOverride) != "" {
+		ghCfg.Repo = strings.TrimSpace(repoOverride)
+	}
+	if strings.TrimSpace(baseBranchOverride) != "" {
+		ghCfg.BaseBranch = strings.TrimSpace(baseBranchOverride)
+	}
+
+	repoFilePath := resolveRepoSpecPath(specPath)
+	crops := integrations.CollectEvidenceCropPaths(bundleDir, draft.FailingStepID)
+	client := integrations.NewGitHubPRClient(ghCfg, httpClient)
+	return client.CreateHealPR(context.Background(), integrations.HealPRRequest{
+		Draft:                 draft,
+		PatchedSpecJSON:       patchedJSON,
+		RepoFilePath:          repoFilePath,
+		ApproverRole:          approverRole,
+		AuditReason:           auditReason,
+		BaseBranch:            ghCfg.BaseBranch,
+		EvidenceArtifactPaths: crops,
+		DryRun:                dryRun,
+	})
+}
+
+func applyPRFailure(resEntry *HealBundleResult, escalate func(int), err error) {
+	var appErr *heal.ApprovalError
+	var dryErr *heal.DryRunError
+	var cfgErr *integrations.ConfigError
+	switch {
+	case errors.As(err, &appErr):
+		resEntry.ErrorCode = appErr.Code
+		escalate(ExitConfigOrInfra)
+	case errors.As(err, &dryErr):
+		resEntry.ErrorCode = dryErr.Code
+		escalate(ExitTestFail)
+	case errors.As(err, &cfgErr):
+		resEntry.ErrorCode = cfgErr.Code
+		escalate(ExitConfigOrInfra)
+	default:
+		resEntry.ErrorCode = integrations.ErrCodeGitHubPR
+		escalate(ExitConfigOrInfra)
+	}
+	resEntry.Error = err.Error()
+}
+
+func resolveRepoSpecPath(specPath string) string {
+	absSpec, err := filepath.Abs(specPath)
+	if err != nil {
+		return filepath.ToSlash(filepath.Clean(specPath))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, gErr := exec.CommandContext(ctx, "git", "-C", filepath.Dir(absSpec), "rev-parse", "--show-toplevel").Output()
+	if gErr == nil {
+		root := strings.TrimSpace(string(out))
+		if root != "" {
+			if rel, rErr := filepath.Rel(root, absSpec); rErr == nil && !strings.HasPrefix(rel, "..") {
+				return filepath.ToSlash(rel)
+			}
+		}
+	}
+	if wd, wErr := os.Getwd(); wErr == nil {
+		if rel, rErr := filepath.Rel(wd, absSpec); rErr == nil && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(filepath.Base(absSpec))
 }

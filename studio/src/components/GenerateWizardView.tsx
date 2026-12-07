@@ -111,6 +111,7 @@ export function GenerateWizardView({
   const [exploreMaxDepth, setExploreMaxDepth] = useState('3');
   const [exploreResult, setExploreResult] = useState<ExploreResponse | null>(null);
   const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
+  const [figmaUrl, setFigmaUrl] = useState('');
   const [previewMode, setPreviewMode] = useState<PreviewMode>('plain');
   const [busyMode, setBusyMode] = useState<'draft' | 'compile' | 'save' | 'explore' | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -155,7 +156,9 @@ export function GenerateWizardView({
   const buildPayload = (draftOnly: boolean) => {
     const trimmedStory = storyId.trim();
     const trimmedUrl = targetUrl.trim();
+    const trimmedFigma = figmaUrl.trim();
     const imagesPayload = attachedImages.length > 0 ? attachedImages : undefined;
+    const figmaUrlsPayload = trimmedFigma ? [trimmedFigma] : undefined;
     if (sourceMode === 'pr_diff') {
       return {
         prDiff: inputText,
@@ -164,6 +167,7 @@ export function GenerateWizardView({
         url: trimmedUrl || undefined,
         draftOnly,
         images: imagesPayload,
+        figmaUrls: figmaUrlsPayload,
       };
     }
     return {
@@ -173,6 +177,7 @@ export function GenerateWizardView({
       url: trimmedUrl || undefined,
       draftOnly,
       images: imagesPayload,
+      figmaUrls: figmaUrlsPayload,
     };
   };
 
@@ -561,6 +566,18 @@ export function GenerateWizardView({
                   rows={6}
                   value={inputText}
                   onChange={(e) => setInputText(e.target.value)}
+                />
+              </label>
+
+              <label className="field" htmlFor="figma-frame-url">
+                <span>Figma Frame URL (optional)</span>
+                <input
+                  id="figma-frame-url"
+                  type="url"
+                  className="input-compact mono"
+                  value={figmaUrl}
+                  onChange={(e) => setFigmaUrl(e.target.value)}
+                  placeholder="https://www.figma.com/design/FILE_KEY/App?node-id=12-34"
                 />
               </label>
 

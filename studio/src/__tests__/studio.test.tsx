@@ -294,6 +294,66 @@ describe('EvidenceTriageView (SCR-03) and HealDiffModal (SCR-04)', () => {
     fireEvent.click(approveBtn);
     expect(onDecide).toHaveBeenCalledWith('run_drift_1:tst_checkout', 'APPROVE', 'lead', '');
   });
+
+  it('enforces ADR-007 Lead Gate on Approve & Open GitHub PR and forwards openPr option', async () => {
+    const onDecide = vi.fn(async () => undefined);
+    const item: ApprovalItem = {
+      id: 'run_drift_pr:tst_checkout',
+      runId: 'run_drift_pr',
+      testId: 'tst_checkout',
+      draft: {
+        schemaVersion: 'assay.heal.draft.v1',
+        runId: 'run_drift_pr',
+        testId: 'tst_checkout',
+        specFile: 'tests/checkout.assay.json',
+        failingStepId: 'step_apply_promo',
+        status: 'DRAFT',
+        costUsd: 0.002,
+        updatedAt: '2026-12-06T10:00:00Z',
+        unifiedDiff: '- expected: "$80.00"\n+ expected: "$75.00"',
+        proposal: {
+          patchType: 'EXPECTATION_CHANGE',
+          requiresLeadApproval: true,
+          stepId: 'step_apply_promo',
+          jsonPatchOps: [{ op: 'replace', path: '/steps/0/assertions/0/expected', value: '$75.00' }],
+          rationale: 'Promo discount increased',
+          citedRef: 'dom#promo-total',
+        },
+        risk: {
+          effectivePatchType: 'EXPECTATION_CHANGE',
+          requiresLeadApproval: true,
+          requiredRole: 'lead',
+          overrodeModelClaim: false,
+        },
+      },
+    };
+
+    const { container } = render(
+      <HealDiffModal
+        item={item}
+        busy={false}
+        onClose={() => undefined}
+        onDecide={onDecide}
+      />,
+    );
+
+    const openPrBtn = screen.getByRole('button', { name: 'Approve & Open GitHub PR' });
+    expect(openPrBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText('Human Approver Role'), { target: { value: 'lead' } });
+    fireEvent.change(screen.getByLabelText('Audit Reason'), { target: { value: 'Lead verified promo copy' } });
+    expect(openPrBtn).not.toBeDisabled();
+    expect((await runAxeAudit(container)).violations).toEqual([]);
+
+    fireEvent.click(openPrBtn);
+    expect(onDecide).toHaveBeenCalledWith(
+      'run_drift_pr:tst_checkout',
+      'APPROVE',
+      'lead',
+      'Lead verified promo copy',
+      { openPr: true },
+    );
+  });
 });
 
 describe('GenerateWizardView (SCR-02)', () => {
@@ -466,6 +526,40 @@ describe('GenerateWizardView (SCR-02)', () => {
     expect(imgs[0].label).toBe('frame-b.png');
     expect(imgs[0].mediaType).toBe('image/png');
     expect(imgs[0].data.length).toBeGreaterThan(0);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('forwards optional Figma Frame URL in POST /api/v1/generate with 0 axe violations', async () => {
+    let seenBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        seenBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              acs: [{ id: 'AC-1', text: 'Match Figma design' }],
+              outlines: [{ title: 'Figma flow', acRefs: ['AC-1'], steps: [{ intent: 'Click button', action: 'click' }] }],
+              plannerSource: 'role-01',
+              costUsd: 0.001,
+            }),
+        };
+      }),
+    );
+
+    const { container } = render(<GenerateWizardView onOpenCompiledSpec={vi.fn()} />);
+    const figmaInput = screen.getByLabelText('Figma Frame URL (optional)') as HTMLInputElement;
+    fireEvent.change(figmaInput, { target: { value: '  https://www.figma.com/design/abc123/Checkout?node-id=12-34  ' } });
+    expect((await runAxeAudit(container)).violations).toEqual([]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Draft Outlines (ROLE-01)' }));
+    await vi.waitFor(() => {
+      expect(seenBody).not.toBeNull();
+    });
+    expect(seenBody!.figmaUrls).toEqual(['https://www.figma.com/design/abc123/Checkout?node-id=12-34']);
 
     vi.unstubAllGlobals();
   });

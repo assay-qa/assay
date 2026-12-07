@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/assay-qa/assay/internal/generate"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 )
 
@@ -48,13 +49,16 @@ func runGenerate(args []string, stdout, stderr io.Writer, deps Dependencies) int
 	draftOnly := fs.Bool("draft-only", false, "Only run ROLE-01 to draft outlines without compiling steps")
 	var imagePaths stringSliceFlag
 	fs.Var(&imagePaths, "image", "Optional PNG/JPEG/WebP Figma frame or design mockup path (repeatable)")
+	var figmaURLs stringSliceFlag
+	fs.Var(&figmaURLs, "figma-url", "Optional Figma file/frame URL to export PNGs via Figma REST API (repeatable)")
+	figmaTokenEnv := fs.String("figma-token-env", "", "Optional environment variable name holding the Figma API token")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
 
 	if err := fs.Parse(args); err != nil {
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "Usage: assay generate [--ac <path|text>] [--diff <path>] [--story <id>] [--url <target>] [--image <path>] [--out <file>] [--driver web|desktop|hybrid-electron] [--config <path>] [--snapshot <path>] [--spec-id <id>] [--title <text>] [--draft-only] [--json]")
+		fmt.Fprintln(stderr, "Usage: assay generate [--ac <path|text>] [--diff <path>] [--story <id>] [--url <target>] [--image <path>] [--figma-url <url>] [--figma-token-env <env>] [--out <file>] [--driver web|desktop|hybrid-electron] [--config <path>] [--snapshot <path>] [--spec-id <id>] [--title <text>] [--draft-only] [--json]")
 		return ExitConfigOrInfra
 	}
 
@@ -94,9 +98,40 @@ func runGenerate(args []string, stdout, stderr io.Writer, deps Dependencies) int
 		images = append(images, att)
 	}
 
+	var loadedCfg *model.Config
+	if strings.TrimSpace(*configPath) != "" {
+		cfg, cfgErr := model.LoadConfig(strings.TrimSpace(*configPath))
+		if cfgErr != nil {
+			fmt.Fprintf(stderr, "generate: %v\n", cfgErr)
+			return ExitConfigOrInfra
+		}
+		loadedCfg = cfg
+	}
+
+	if len(figmaURLs) > 0 {
+		figmaCfg := integrations.LoadFigmaConfigFromEnv(*figmaTokenEnv)
+		if loadedCfg != nil && loadedCfg.Integrations != nil {
+			figmaCfg = integrations.MergeFigmaIntegration(figmaCfg, loadedCfg.Integrations.Figma)
+		}
+		figmaClient := integrations.NewFigmaClient(figmaCfg, deps.FigmaHTTPClient)
+		for _, rawFigmaURL := range figmaURLs {
+			remaining := model.MaxImageAttachments - len(images)
+			if remaining <= 0 {
+				fmt.Fprintf(stderr, "generate: exceeded max %d design image attachments\n", model.MaxImageAttachments)
+				return ExitConfigOrInfra
+			}
+			atts, _, fErr := figmaClient.FetchDesignAttachments(context.Background(), rawFigmaURL, remaining)
+			if fErr != nil {
+				fmt.Fprintf(stderr, "generate: import Figma URL %s: %v\n", rawFigmaURL, fErr)
+				return ExitConfigOrInfra
+			}
+			images = append(images, atts...)
+		}
+	}
+
 	router := deps.GenerateRouter
-	if router == nil && strings.TrimSpace(*configPath) != "" {
-		built, bErr := buildRouterFromConfigPath(*configPath)
+	if router == nil && loadedCfg != nil {
+		built, bErr := model.BuildRouterFromConfig(loadedCfg)
 		if bErr != nil {
 			fmt.Fprintf(stderr, "generate: %v\n", bErr)
 			return ExitConfigOrInfra

@@ -356,9 +356,13 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Decision string `json:"decision"`
-		Role     string `json:"role"`
-		Comment  string `json:"comment"`
+		Decision   string `json:"decision"`
+		Role       string `json:"role"`
+		Comment    string `json:"comment"`
+		OpenPR     bool   `json:"openPr,omitempty"`
+		PRDryRun   bool   `json:"prDryRun,omitempty"`
+		Repo       string `json:"repo,omitempty"`
+		BaseBranch string `json:"baseBranch,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", "invalid decision JSON body")
@@ -490,12 +494,83 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	snapshot := *item
 	s.mu.Unlock()
 
-	writeJSONResponse(w, http.StatusOK, map[string]any{
+	respPayload := map[string]any{
 		"applied":  true,
 		"decision": "APPROVE",
 		"result":   applyRes,
 		"approval": snapshot,
-	})
+	}
+
+	if body.OpenPR || body.PRDryRun {
+		patchedJSON, rErr := os.ReadFile(snapshot.Draft.SpecFile)
+		if rErr != nil {
+			writeJSONResponse(w, http.StatusInternalServerError, map[string]any{
+				"applied":   true,
+				"decision":  "APPROVE",
+				"result":    applyRes,
+				"approval":  snapshot,
+				"errorCode": integrations.ErrCodeGitHubPR,
+				"error":     fmt.Sprintf("read applied spec for PR: %v", rErr),
+			})
+			return
+		}
+		ghCfg := integrations.LoadGitHubPRConfigFromEnv(s.cfg.WorkDir, "")
+		if s.cfg.GitHubPRConfig != nil {
+			ghCfg = *s.cfg.GitHubPRConfig
+		}
+		if strings.TrimSpace(body.Repo) != "" {
+			ghCfg.Repo = strings.TrimSpace(body.Repo)
+		}
+		if strings.TrimSpace(body.BaseBranch) != "" {
+			ghCfg.BaseBranch = strings.TrimSpace(body.BaseBranch)
+		}
+		repoFilePath := snapshot.Draft.SpecFile
+		if absWork, err1 := filepath.Abs(s.cfg.WorkDir); err1 == nil {
+			if absSpec, err2 := filepath.Abs(snapshot.Draft.SpecFile); err2 == nil {
+				if rel, err3 := filepath.Rel(absWork, absSpec); err3 == nil && !strings.HasPrefix(rel, "..") {
+					repoFilePath = filepath.ToSlash(rel)
+				}
+			}
+		}
+		crops := integrations.CollectEvidenceCropPaths(snapshot.BundleDir, snapshot.Draft.FailingStepID)
+		ghClient := integrations.NewGitHubPRClient(ghCfg, s.cfg.IntegrationsHTTPClient)
+		prRes, prErr := ghClient.CreateHealPR(r.Context(), integrations.HealPRRequest{
+			Draft:                 snapshot.Draft,
+			PatchedSpecJSON:       patchedJSON,
+			RepoFilePath:          repoFilePath,
+			ApproverRole:          role,
+			AuditReason:           body.Comment,
+			BaseBranch:            ghCfg.BaseBranch,
+			EvidenceArtifactPaths: crops,
+			DryRun:                body.PRDryRun,
+		})
+		if prErr != nil {
+			status := http.StatusBadGateway
+			errCode := integrations.ErrCodeGitHubPR
+			var cfgErr *integrations.ConfigError
+			var appErr *heal.ApprovalError
+			switch {
+			case errors.As(prErr, &appErr):
+				status = appErr.HTTPStatus
+				errCode = appErr.Code
+			case errors.As(prErr, &cfgErr):
+				status = http.StatusBadRequest
+				errCode = cfgErr.Code
+			}
+			writeJSONResponse(w, status, map[string]any{
+				"applied":   true,
+				"decision":  "APPROVE",
+				"result":    applyRes,
+				"approval":  snapshot,
+				"errorCode": errCode,
+				"error":     prErr.Error(),
+			})
+			return
+		}
+		respPayload["pr"] = prRes
+	}
+
+	writeJSONResponse(w, http.StatusOK, respPayload)
 }
 
 func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
@@ -635,6 +710,8 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		generate.Request
 		SavePath   string   `json:"savePath,omitempty"`
 		ImagePaths []string `json:"imagePaths,omitempty"`
+		FigmaURL   string   `json:"figmaUrl,omitempty"`
+		FigmaURLs  []string `json:"figmaUrls,omitempty"`
 	}
 	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 12<<20))
 	if err != nil {
@@ -662,6 +739,41 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body.Images = append(body.Images, att)
+	}
+
+	var figmaURLs []string
+	if u := strings.TrimSpace(body.FigmaURL); u != "" {
+		figmaURLs = append(figmaURLs, u)
+	}
+	for _, u := range body.FigmaURLs {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			figmaURLs = append(figmaURLs, trimmed)
+		}
+	}
+	if len(figmaURLs) > 0 {
+		figmaCfg := integrations.LoadFigmaConfigFromEnv("")
+		if s.cfg.FigmaConfig != nil {
+			figmaCfg = *s.cfg.FigmaConfig
+		}
+		figmaClient := integrations.NewFigmaClient(figmaCfg, s.cfg.IntegrationsHTTPClient)
+		for _, rawFigmaURL := range figmaURLs {
+			remaining := model.MaxImageAttachments - len(body.Images)
+			if remaining <= 0 {
+				writeJSONError(w, http.StatusBadRequest, generate.ErrCodeInvalidImage, fmt.Sprintf("exceeded max %d design image attachments", model.MaxImageAttachments))
+				return
+			}
+			atts, _, fErr := figmaClient.FetchDesignAttachments(r.Context(), rawFigmaURL, remaining)
+			if fErr != nil {
+				var cfgErr *integrations.ConfigError
+				if errors.As(fErr, &cfgErr) {
+					writeJSONError(w, http.StatusBadRequest, cfgErr.Code, cfgErr.Message)
+					return
+				}
+				writeJSONError(w, http.StatusBadGateway, integrations.ErrCodeGitHubPR, fErr.Error())
+				return
+			}
+			body.Images = append(body.Images, atts...)
+		}
 	}
 
 	savePath := strings.TrimSpace(body.SavePath)

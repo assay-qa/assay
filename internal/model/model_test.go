@@ -697,6 +697,60 @@ func TestConfigSchemaValidationASYSchema001(t *testing.T) {
 			t.Fatalf("expected *ConfigSchemaError ASY-SCHEMA-001, got %v", loadErr)
 		}
 	})
+
+	t.Run("accepts valid integrations figma and github and rejects unknown fields", func(t *testing.T) {
+		valid := `{
+			"schemaVersion": "assay.config.v1",
+			"providers": {
+				"local": {"type": "ollama", "model": "qwen3.5:9b"}
+			},
+			"roles": {
+				"ROLE-01": {"primary": "local"}
+			},
+			"integrations": {
+				"figma": {"apiBaseUrl": "https://api.figma.com", "tokenEnv": "FIGMA_TOKEN", "scale": 2},
+				"github": {"apiBaseUrl": "https://api.github.com", "tokenEnv": "GITHUB_TOKEN", "repo": "assay-qa/assay", "baseBranch": "main"}
+			}
+		}`
+		cfg, errs := ValidateConfigBytes([]byte(valid))
+		if len(errs) != 0 {
+			t.Fatalf("unexpected schema errors: %+v", errs)
+		}
+		if cfg.Integrations == nil || cfg.Integrations.Figma == nil || cfg.Integrations.GitHub == nil {
+			t.Fatalf("expected integrations figma/github populated, got %+v", cfg.Integrations)
+		}
+		if cfg.Integrations.GitHub.Repo != "assay-qa/assay" {
+			t.Fatalf("expected repo assay-qa/assay, got %q", cfg.Integrations.GitHub.Repo)
+		}
+
+		bad := `{
+			"providers": {
+				"local": {"type": "ollama", "model": "qwen3.5:9b"}
+			},
+			"roles": {
+				"ROLE-01": {"primary": "local"}
+			},
+			"integrations": {
+				"unknownInt": {},
+				"figma": {"apiBaseUrl": "not-a-url", "scale": 9, "extraFigma": true},
+				"github": {"repo": "noslash", "extraGitHub": 1}
+			}
+		}`
+		_, badErrs := ValidateConfigBytes([]byte(bad))
+		joined := (&ConfigSchemaError{Code: "ASY-SCHEMA-001", Errors: badErrs}).Error()
+		for _, wantPath := range []string{
+			"/integrations/unknownInt",
+			"/integrations/figma/apiBaseUrl",
+			"/integrations/figma/scale",
+			"/integrations/figma/extraFigma",
+			"/integrations/github/repo",
+			"/integrations/github/extraGitHub",
+		} {
+			if !strings.Contains(joined, wantPath) {
+				t.Fatalf("expected diagnostic path %q in %q", wantPath, joined)
+			}
+		}
+	})
 }
 
 type spyModelProvider struct {

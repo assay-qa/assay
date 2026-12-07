@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -79,3 +80,23 @@ jobs:
         run: |
           go test -tags embed_studio -race -v ./studio/...
           go build -tags embed_studio -o assay ./cmd/assay
+
+  linux-desktop-xvfb:
+    name: Linux Desktop Xvfb Video Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Xvfb & FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb ffmpeg
+
+      - name: Run Xvfb x11grab drawbox video parity suite
+        run: ./scripts/smoke-linux-desktop-xvfb.sh

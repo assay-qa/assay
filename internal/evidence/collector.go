@@ -38,6 +38,10 @@ type DesktopCaptureDriver interface {
 	DesktopScreenshot(ctx context.Context, path string) error
 }
 
+type desktopVideoMasker interface {
+	AddVideoSecretBox(box driver.Box)
+}
+
 // CollectorOptions configures Evidence Bundle assembly for a single test run.
 type CollectorOptions struct {
 	BaseDir       string
@@ -330,6 +334,14 @@ func (c *Collector) collectSecretBoxes(ctx context.Context) []SecretBox {
 			Height: int(math.Max(1, math.Round(box.Height*scale))),
 		}
 		boxes = append(boxes, sb)
+		if masker, ok := c.opts.DesktopDriver.(desktopVideoMasker); ok {
+			masker.AddVideoSecretBox(driver.Box{
+				X:      float64(sb.X),
+				Y:      float64(sb.Y),
+				Width:  float64(sb.Width),
+				Height: float64(sb.Height),
+			})
+		}
 	}
 	return boxes
 }
@@ -415,6 +427,7 @@ func (c *Collector) Finalize(ctx context.Context, _ bool) (*Manifest, string, er
 				Warning:             snap.Video.Warning,
 				Codec:               snap.Video.Codec,
 				Framerate:           snap.Video.Framerate,
+				MaskedBoxesCount:    snap.Video.MaskedBoxesCount,
 				SpawnEpochMS:        snap.Video.SpawnEpochMS,
 				PTS0EpochMS:         snap.Video.PTS0EpochMS,
 				StopEpochMS:         snap.Video.StopEpochMS,

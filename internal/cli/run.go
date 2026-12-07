@@ -47,9 +47,11 @@ type RunConfig struct {
 	SkipSoft       bool
 	StrictSoft     bool
 	EvidenceDir    string
-	BrowserBinary  string
-	DesktopBinary  string
-	StopAtStep     string
+	BrowserBinary    string
+	DesktopBinary    string
+	BrowserTransport string
+	DesktopTransport string
+	StopAtStep       string
 	VerifierRouter *model.RoleRouter
 	Tracer         *telemetry.Tracer
 }
@@ -108,6 +110,8 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	slackWebhook := fs.String("slack-webhook", "", "Optional Slack Incoming Webhook URL for deduplicated failure/quarantine/approval alerts")
 	slackDedupeStore := fs.String("slack-dedupe-store", "", "Slack alert deduplication cache path (defaults to .assay/slack-dedupe.json)")
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
+	browserTransport := fs.String("browser-transport", strings.TrimSpace(os.Getenv("ASSAY_BROWSER_TRANSPORT")), "Optional browser polling transport override (cli|mcp)")
+	desktopTransport := fs.String("desktop-transport", strings.TrimSpace(os.Getenv("ASSAY_DESKTOP_TRANSPORT")), "Optional desktop polling transport override (cli|ffi)")
 	otelEndpoint := fs.String("otel-endpoint", "", "Optional OpenTelemetry OTLP/HTTP trace collector URL (also reads OTEL_EXPORTER_OTLP_ENDPOINT)")
 	traceOut := fs.String("trace-out", "", "Optional path to write OpenTelemetry spans as local JSONL")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
@@ -355,9 +359,11 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 				SkipSoft:       *skipSoft,
 				StrictSoft:     *strictSoft,
 				EvidenceDir:    trimmedEvidenceDir,
-				BrowserBinary:  browserBin,
-				DesktopBinary:  desktopBin,
-				StopAtStep:     trimmedStep,
+				BrowserBinary:    browserBin,
+				DesktopBinary:    desktopBin,
+				BrowserTransport: strings.TrimSpace(*browserTransport),
+				DesktopTransport: strings.TrimSpace(*desktopTransport),
+				StopAtStep:       trimmedStep,
 				VerifierRouter: verifierRouter,
 				Tracer:         tracer,
 			}
@@ -907,38 +913,49 @@ func defaultRunnerFactory(cfg RunConfig) (runner.Runner, error) {
 		drvKind = "web"
 	}
 
+	browserTransportKind := strings.ToLower(strings.TrimSpace(cfg.BrowserTransport))
+	if browserTransportKind != "" && browserTransportKind != "cli" && browserTransportKind != "mcp" {
+		return nil, fmt.Errorf("unsupported --browser-transport %q (expected cli or mcp)", cfg.BrowserTransport)
+	}
+	desktopTransportKind := strings.ToLower(strings.TrimSpace(cfg.DesktopTransport))
+	if desktopTransportKind != "" && desktopTransportKind != "cli" && desktopTransportKind != "ffi" {
+		return nil, fmt.Errorf("unsupported --desktop-transport %q (expected cli or ffi)", cfg.DesktopTransport)
+	}
+
 	var drv driver.Driver
 	var webProbe driver.WebProbe
 	var desktopProbe driver.DesktopProbe
 
+	browserOpts := []driver.BrowserOption{
+		driver.WithBinary(cfg.BrowserBinary),
+		driver.WithHeaded(cfg.Headed),
+		driver.WithDefaultTimeout(cfg.Timeout),
+	}
+	if browserTransportKind == "mcp" {
+		browserOpts = append(browserOpts, driver.WithBrowserMCPStdio(true))
+	}
+
+	desktopOpts := []driver.DesktopOption{
+		driver.WithDesktopBinary(cfg.DesktopBinary),
+		driver.WithDesktopHeaded(cfg.Headed),
+		driver.WithDesktopDefaultTimeout(cfg.Timeout),
+	}
+	if desktopTransportKind == "ffi" {
+		desktopOpts = append(desktopOpts, driver.WithDesktopFFI(""))
+	}
+
 	switch drvKind {
 	case "web":
-		bd := driver.NewBrowserDriver(
-			driver.WithBinary(cfg.BrowserBinary),
-			driver.WithHeaded(cfg.Headed),
-			driver.WithDefaultTimeout(cfg.Timeout),
-		)
+		bd := driver.NewBrowserDriver(browserOpts...)
 		drv = bd
 		webProbe = bd
 	case "desktop":
-		dd := driver.NewDesktopDriver(
-			driver.WithDesktopBinary(cfg.DesktopBinary),
-			driver.WithDesktopHeaded(cfg.Headed),
-			driver.WithDesktopDefaultTimeout(cfg.Timeout),
-		)
+		dd := driver.NewDesktopDriver(desktopOpts...)
 		drv = dd
 		desktopProbe = dd
 	case "hybrid-electron", "hybrid":
-		dd := driver.NewDesktopDriver(
-			driver.WithDesktopBinary(cfg.DesktopBinary),
-			driver.WithDesktopHeaded(cfg.Headed),
-			driver.WithDesktopDefaultTimeout(cfg.Timeout),
-		)
-		bd := driver.NewBrowserDriver(
-			driver.WithBinary(cfg.BrowserBinary),
-			driver.WithHeaded(cfg.Headed),
-			driver.WithDefaultTimeout(cfg.Timeout),
-		)
+		dd := driver.NewDesktopDriver(desktopOpts...)
+		bd := driver.NewBrowserDriver(browserOpts...)
 		hb := driver.NewHybridElectronBridge(dd, bd)
 		drv = hb
 		webProbe = hb

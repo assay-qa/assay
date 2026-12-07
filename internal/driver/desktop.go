@@ -82,21 +82,45 @@ func WithDesktopVideoRecorder(rec *DesktopVideoRecorder) DesktopOption {
 	}
 }
 
+// WithDesktopTransport attaches an optional fast desktop polling transport (e.g. libagent_desktop_ffi ABI v7).
+func WithDesktopTransport(t DesktopPollTransport) DesktopOption {
+	return func(d *DesktopDriver) {
+		d.pollTransport = t
+		d.ownsTransport = false
+	}
+}
+
+// WithDesktopFFI enables optional libagent_desktop_ffi (ABI v7) polling with seamless CLI fallback.
+func WithDesktopFFI(libPath string) DesktopOption {
+	return func(d *DesktopDriver) {
+		d.enableFFI = true
+		d.ffiLibPath = strings.TrimSpace(libPath)
+	}
+}
+
 // DesktopDriver wraps `agent-desktop --json --session <id>` (PRD-007, ADR-005, TSD-MOD-03).
 type DesktopDriver struct {
-	mu             sync.RWMutex
-	binary         string
-	runner         CommandRunner
-	sessionID      string
-	cfg            SessionConfig
-	activeApp      string
-	activeSurface  string
-	axPollInterval time.Duration
-	videoRecorder  *DesktopVideoRecorder
-	videoMeta      DesktopVideoMetadata
-	videoStopped   bool
-	alignedTrace   []AlignedTraceEvent
-	lastTrace      []TraceEvent
+	mu                 sync.RWMutex
+	binary             string
+	runner             CommandRunner
+	sessionID          string
+	cfg                SessionConfig
+	activeApp          string
+	activeSurface      string
+	axPollInterval     time.Duration
+	videoRecorder      *DesktopVideoRecorder
+	videoMeta          DesktopVideoMetadata
+	videoStopped       bool
+	pendingSecretBoxes []Box
+	alignedTrace       []AlignedTraceEvent
+	lastTrace          []TraceEvent
+	pollTransport      DesktopPollTransport
+	enableFFI          bool
+	ffiLibPath         string
+	ownsTransport      bool
+	fastHits           int64
+	cliFallbacks       int64
+	lastFallbackError  string
 }
 
 // NewDesktopDriver constructs a DesktopDriver with safe defaults.
@@ -115,7 +139,63 @@ func NewDesktopDriver(opts ...DesktopOption) *DesktopDriver {
 			opt(d)
 		}
 	}
+	if d.pollTransport == nil && d.enableFFI {
+		if tr, err := OpenDesktopFFITransport(d.ffiLibPath); err == nil {
+			d.pollTransport = tr
+			d.ownsTransport = true
+		} else {
+			d.cliFallbacks++
+			d.lastFallbackError = err.Error()
+		}
+	}
 	return d
+}
+
+// TransportStats returns fast-path FFI hit and CLI fallback telemetry (SRS-008).
+func (d *DesktopDriver) TransportStats() TransportStats {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	name := "cli"
+	if d.pollTransport != nil {
+		name = d.pollTransport.Name()
+	}
+	return TransportStats{
+		Transport:         name,
+		FastHits:          d.fastHits,
+		CLIFallbacks:      d.cliFallbacks,
+		LastFallbackError: d.lastFallbackError,
+	}
+}
+
+func (d *DesktopDriver) tryFFIPoll(ctx context.Context, req DesktopFFIRequest, timeout time.Duration) (DesktopFFIResponse, bool) {
+	d.mu.RLock()
+	tr := d.pollTransport
+	sid := d.sessionID
+	d.mu.RUnlock()
+	if tr == nil {
+		return DesktopFFIResponse{}, false
+	}
+	if strings.TrimSpace(req.SessionID) == "" {
+		req.SessionID = sid
+	}
+	pollCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		pollCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	resp, err := tr.Poll(pollCtx, req)
+	if err != nil {
+		d.mu.Lock()
+		d.cliFallbacks++
+		d.lastFallbackError = err.Error()
+		d.mu.Unlock()
+		return DesktopFFIResponse{}, false
+	}
+	d.mu.Lock()
+	d.fastHits++
+	d.mu.Unlock()
+	return resp, true
 }
 
 // Target identifies this driver as the desktop OS accessibility adapter.
@@ -281,6 +361,14 @@ func (d *DesktopDriver) CloseSession(ctx context.Context, sessionID string) erro
 		}
 	}
 
+	d.mu.RLock()
+	tr := d.pollTransport
+	ownsTr := d.ownsTransport
+	d.mu.RUnlock()
+	if ownsTr && tr != nil {
+		_ = tr.Close()
+	}
+
 	return firstErr
 }
 
@@ -295,18 +383,52 @@ func (d *DesktopDriver) Snapshot(ctx context.Context) (string, error) {
 
 // SnapshotWithSurface captures an AX snapshot, omitting --skeleton whenever surface != "" per Day 5 native sheet rules.
 func (d *DesktopDriver) SnapshotWithSurface(ctx context.Context, surface string) (string, []desktopNode, error) {
+	return d.SnapshotWithOptions(ctx, surface, "")
+}
+
+// SnapshotWithOptions captures a desktop AX tree while strictly preserving --skeleton vs --surface/--root isolation.
+func (d *DesktopDriver) SnapshotWithOptions(ctx context.Context, surface, rootRef string) (string, []desktopNode, error) {
 	d.mu.RLock()
 	activeApp := d.activeApp
 	timeout := d.cfg.ProbeTimeout
 	d.mu.RUnlock()
 
+	trimmedSurface := strings.TrimSpace(surface)
+	trimmedRoot := strings.TrimSpace(rootRef)
+	useSkeleton := trimmedSurface == "" && trimmedRoot == ""
+
+	if ffiResp, ok := d.tryFFIPoll(ctx, DesktopFFIRequest{
+		ABIVersion:  DesktopFFIABIVersion,
+		Command:     "snapshot",
+		App:         activeApp,
+		Surface:     trimmedSurface,
+		RootRef:     trimmedRoot,
+		Skeleton:    useSkeleton,
+		Compact:     true,
+		Interactive: true,
+	}, timeout); ok {
+		nodes := collectDesktopNodes(ffiResp.Data)
+		if snap := stringFromData(ffiResp.Data, "snapshot"); snap != "" {
+			return snap, nodes, nil
+		}
+		if ffiResp.Data != nil {
+			if encoded, mErr := json.Marshal(ffiResp.Data); mErr == nil {
+				return string(encoded), nodes, nil
+			}
+		}
+		if ffiResp.Raw != "" {
+			return ffiResp.Raw, nodes, nil
+		}
+	}
+
 	args := []string{"snapshot"}
 	if activeApp != "" {
 		args = append(args, "--app", activeApp)
 	}
-	trimmedSurface := strings.TrimSpace(surface)
 	if trimmedSurface != "" {
 		args = append(args, "--surface", trimmedSurface)
+	} else if trimmedRoot != "" {
+		args = append(args, "--root", trimmedRoot)
 	} else {
 		args = append(args, "--skeleton")
 	}
@@ -560,6 +682,16 @@ func (d *DesktopDriver) WindowExists(ctx context.Context, appOrTitle string) (bo
 	timeout := d.cfg.ProbeTimeout
 	d.mu.RUnlock()
 
+	if ffiResp, ok := d.tryFFIPoll(ctx, DesktopFFIRequest{
+		ABIVersion: DesktopFFIABIVersion,
+		Command:    "list-windows",
+		App:        activeApp,
+	}, timeout); ok {
+		if jsonMatchesNeedle(ffiResp.Data, needle) || strings.Contains(strings.ToLower(ffiResp.Raw), needle) {
+			return true, nil
+		}
+	}
+
 	args := []string{"list-windows"}
 	if activeApp != "" {
 		args = append(args, "--app", activeApp)
@@ -593,6 +725,17 @@ func (d *DesktopDriver) SurfacePresent(ctx context.Context, surface string) (boo
 	timeout := d.cfg.ProbeTimeout
 	d.mu.RUnlock()
 
+	if ffiResp, ok := d.tryFFIPoll(ctx, DesktopFFIRequest{
+		ABIVersion: DesktopFFIABIVersion,
+		Command:    "list-surfaces",
+		App:        activeApp,
+	}, timeout); ok {
+		if jsonMatchesNeedle(ffiResp.Data, needle) {
+			return true, nil
+		}
+		return strings.Contains(strings.ToLower(ffiResp.Raw), needle), nil
+	}
+
 	args := []string{"list-surfaces"}
 	if activeApp != "" {
 		args = append(args, "--app", activeApp)
@@ -615,6 +758,20 @@ func (d *DesktopDriver) CompactSnapshot(ctx context.Context) (string, error) {
 	return d.Snapshot(ctx)
 }
 
+// AddVideoSecretBox registers a secret bounding box for ffmpeg drawbox video redaction (UNV-03).
+func (d *DesktopDriver) AddVideoSecretBox(box Box) {
+	if box.Width <= 0 || box.Height <= 0 {
+		return
+	}
+	d.mu.Lock()
+	rec := d.videoRecorder
+	d.pendingSecretBoxes = append(d.pendingSecretBoxes, box)
+	d.mu.Unlock()
+	if rec != nil {
+		rec.AddSecretBox(box)
+	}
+}
+
 // StartDesktopVideo starts ADR-010 external ffmpeg desktop video capture if not already active.
 func (d *DesktopDriver) StartDesktopVideo(ctx context.Context, videoPath string) (DesktopVideoMetadata, error) {
 	d.mu.Lock()
@@ -624,9 +781,17 @@ func (d *DesktopDriver) StartDesktopVideo(ctx context.Context, videoPath string)
 		return meta, nil
 	}
 	rec := d.videoRecorder
+	pending := append([]Box(nil), d.pendingSecretBoxes...)
 	if rec == nil {
-		rec = NewDesktopVideoRecorder(DesktopVideoConfig{OutputPath: videoPath})
+		rec = NewDesktopVideoRecorder(DesktopVideoConfig{
+			OutputPath:  videoPath,
+			SecretBoxes: pending,
+		})
 		d.videoRecorder = rec
+	} else {
+		for _, sb := range pending {
+			rec.AddSecretBox(sb)
+		}
 	}
 	d.videoStopped = false
 	d.mu.Unlock()
@@ -723,6 +888,7 @@ func (d *DesktopDriver) DesktopProperty(ctx context.Context, target spec.Target,
 	}
 
 	d.mu.RLock()
+	activeApp := d.activeApp
 	surface := d.activeSurface
 	timeout := d.cfg.ProbeTimeout
 	d.mu.RUnlock()
@@ -738,6 +904,19 @@ func (d *DesktopDriver) DesktopProperty(ctx context.Context, target spec.Target,
 
 	switch prop {
 	case "visible", "enabled", "checked", "focused", "expanded", "selected":
+		if ffiResp, ok := d.tryFFIPoll(ctx, DesktopFFIRequest{
+			ABIVersion: DesktopFFIABIVersion,
+			Command:    "is",
+			App:        activeApp,
+			Surface:    strings.TrimSpace(surface),
+			Ref:        ref,
+			Property:   prop,
+		}, timeout); ok {
+			if b, okBool := parseDesktopBoolFromData(ffiResp.Data, prop, ffiResp.Raw); okBool {
+				return strconv.FormatBool(b), nil
+			}
+		}
+
 		args := []string{"is", ref, "--property", prop}
 		if surface != "" {
 			args = append(args, "--surface", surface)
@@ -754,6 +933,19 @@ func (d *DesktopDriver) DesktopProperty(ctx context.Context, target spec.Target,
 		}
 		return "", fmt.Errorf("desktop property %q did not return a boolean value", prop)
 	default:
+		if ffiResp, ok := d.tryFFIPoll(ctx, DesktopFFIRequest{
+			ABIVersion: DesktopFFIABIVersion,
+			Command:    "get",
+			App:        activeApp,
+			Surface:    strings.TrimSpace(surface),
+			Ref:        ref,
+			Property:   prop,
+		}, timeout); ok {
+			if val := extractDesktopPropString(ffiResp.Data, prop, ffiResp.Raw); val != "" {
+				return val, nil
+			}
+		}
+
 		args := []string{"get", prop, ref}
 		if surface != "" {
 			args = append(args, "--surface", surface)

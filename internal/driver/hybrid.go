@@ -323,6 +323,11 @@ func (h *HybridElectronBridge) StartDesktopVideo(ctx context.Context, videoPath 
 	return h.desktop.StartDesktopVideo(ctx, videoPath)
 }
 
+// AddVideoSecretBox registers a secret bounding box for desktop/hybrid video drawbox redaction (UNV-03).
+func (h *HybridElectronBridge) AddVideoSecretBox(box Box) {
+	h.desktop.AddVideoSecretBox(box)
+}
+
 // CollectDesktopEvidence delegates ADR-010 desktop trace & video alignment collection to DesktopDriver.
 func (h *HybridElectronBridge) CollectDesktopEvidence(ctx context.Context) (DesktopEvidenceSnapshot, error) {
 	return h.desktop.CollectDesktopEvidence(ctx)

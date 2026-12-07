@@ -81,6 +81,7 @@ func TestReleasePackagingArtifactsAndDocsFreshness(t *testing.T) {
 		"xvfb",
 		"COPY LICENSE",
 		"COPY NOTICE",
+		"COPY THIRD_PARTY_NOTICES.md",
 	} {
 		if !strings.Contains(dockerfile, want) {
 			t.Fatalf("Dockerfile missing required directive %q", want)
@@ -100,10 +101,33 @@ func TestReleasePackagingArtifactsAndDocsFreshness(t *testing.T) {
 		"arm64",
 		"LICENSE",
 		"NOTICE",
+		"THIRD_PARTY_NOTICES.md",
+		"CHANGELOG.md",
 		"checksums.txt",
 	} {
 		if !strings.Contains(goreleaser, want) {
 			t.Fatalf(".goreleaser.yaml missing required entry %q", want)
+		}
+	}
+
+	notices := readFile("THIRD_PARTY_NOTICES.md")
+	for _, want := range []string{"agent-browser", "axe-core", "MPL-2.0"} {
+		if !strings.Contains(notices, want) {
+			t.Fatalf("THIRD_PARTY_NOTICES.md missing required attribution %q", want)
+		}
+	}
+
+	changelog := readFile("CHANGELOG.md")
+	if !strings.Contains(changelog, "0.1.0") {
+		t.Fatalf("CHANGELOG.md missing 0.1.0 release notes")
+	}
+
+	for _, scriptRel := range []string{
+		filepath.Join("scripts", "install.sh"),
+		filepath.Join("scripts", "smoke-container.sh"),
+	} {
+		if _, err := os.Stat(filepath.Join(root, scriptRel)); err != nil {
+			t.Fatalf("expected script %s to exist: %v", scriptRel, err)
 		}
 	}
 
@@ -128,7 +152,7 @@ func TestReleasePackagingArtifactsAndDocsFreshness(t *testing.T) {
 	}
 
 	readme := readFile("README.md")
-	for _, want := range []string{"assay-qa/action@v1", "ghcr.io/assay-qa/assay-runner", "assay.config.v1", "coverage", "eval"} {
+	for _, want := range []string{"assay-qa/action@v1", "ghcr.io/assay-qa/assay-runner", "assay.config.v1", "coverage", "eval", "scripts/install.sh", "brew install", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md"} {
 		if !strings.Contains(readme, want) {
 			t.Fatalf("README.md missing expected section/command reference %q", want)
 		}

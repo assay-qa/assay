@@ -38,6 +38,8 @@ type Environment struct {
 	BaseURLVar      string        `json:"baseUrlVar,omitempty"`
 	AllowedDomains  []string      `json:"allowedDomains,omitempty"`
 	AuthProfile     string        `json:"authProfile,omitempty"`
+	AuthStatePath   string        `json:"authStatePath,omitempty"`
+	AuthMode        string        `json:"authMode,omitempty"`
 	AppName         string        `json:"appName,omitempty"`
 	DesktopArgs     []string      `json:"desktopArgs,omitempty"`
 	CleanupCloseApp bool          `json:"cleanupCloseApp,omitempty"`

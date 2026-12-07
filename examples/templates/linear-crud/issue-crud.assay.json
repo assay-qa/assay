@@ -1,0 +1,149 @@
+{
+  "$schema": "https://assay-qa.dev/schemas/assay.test.v1.json",
+  "schemaVersion": "assay.test.v1",
+  "id": "tpl_linear_issue_crud",
+  "title": "Linear-Style Workspace: Create, transition, and archive an issue cleanly",
+  "driver": "web",
+  "metadata": {
+    "acRefs": ["TPL-CRUD#AC-1", "TPL-CRUD#AC-2"],
+    "tags": ["template", "crud", "linear-style", "regression"],
+    "readOnlySafe": false,
+    "authoredBy": "assay-templates@assay-qa.dev"
+  },
+  "environment": {
+    "baseUrlVar": "BASE_URL",
+    "allowedDomains": ["127.0.0.1", "localhost"],
+    "networkMocks": [
+      {
+        "urlPattern": "**/analytics/**",
+        "mode": "abort",
+        "resourceTypes": ["script", "xhr", "fetch"]
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "step_1",
+      "order": 1,
+      "intent": "Open the issue triage board",
+      "driverTarget": "web",
+      "action": "open",
+      "input": { "url": "{{BASE_URL}}/issues" },
+      "assertions": [
+        {
+          "id": "crud_a1_url",
+          "mode": "hard",
+          "kind": "url_matches",
+          "expected": "**/issues*",
+          "acClauseId": "TPL-CRUD#AC-1"
+        },
+        {
+          "id": "crud_a1_count",
+          "mode": "hard",
+          "kind": "text_equals",
+          "target": { "primary": { "by": "testid", "value": "issue-count" } },
+          "expected": "0 active"
+        }
+      ]
+    },
+    {
+      "id": "step_2",
+      "order": 2,
+      "intent": "Enter new issue title",
+      "driverTarget": "web",
+      "action": "fill",
+      "target": {
+        "primary": { "by": "label", "value": "Issue title" },
+        "fallbacks": [{ "by": "testid", "value": "issue-title-input" }]
+      },
+      "input": { "value": "Fix checkout promo rounding", "isSecret": false },
+      "assertions": []
+    },
+    {
+      "id": "step_3",
+      "order": 3,
+      "intent": "Create issue and verify it appears in Todo state",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Create Issue", "exact": true },
+        "fallbacks": [{ "by": "testid", "value": "create-issue-btn" }]
+      },
+      "assertions": [
+        {
+          "id": "crud_a3_net",
+          "mode": "hard",
+          "kind": "network_status",
+          "urlFilter": "/api/issues",
+          "method": "POST",
+          "expected": 201
+        },
+        {
+          "id": "crud_a3_title",
+          "mode": "hard",
+          "kind": "text_contains",
+          "target": { "primary": { "by": "testid", "value": "issue-list" } },
+          "expected": "Fix checkout promo rounding",
+          "acClauseId": "TPL-CRUD#AC-1"
+        },
+        {
+          "id": "crud_a3_badge",
+          "mode": "hard",
+          "kind": "text_equals",
+          "target": { "primary": { "by": "testid", "value": "issue-status-badge" } },
+          "expected": "Todo",
+          "acClauseId": "TPL-CRUD#AC-1"
+        }
+      ]
+    },
+    {
+      "id": "step_4",
+      "order": 4,
+      "intent": "Transition issue status from Todo to In Progress",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Start Progress", "exact": true },
+        "fallbacks": [{ "by": "testid", "value": "start-progress-btn" }]
+      },
+      "assertions": [
+        {
+          "id": "crud_a4_badge",
+          "mode": "hard",
+          "kind": "text_equals",
+          "target": { "primary": { "by": "testid", "value": "issue-status-badge" } },
+          "expected": "In Progress",
+          "acClauseId": "TPL-CRUD#AC-2"
+        }
+      ]
+    },
+    {
+      "id": "step_5",
+      "order": 5,
+      "intent": "Archive the completed issue and verify clean zero-active state",
+      "driverTarget": "web",
+      "action": "click",
+      "target": {
+        "primary": { "by": "role", "role": "button", "name": "Archive Issue", "exact": true },
+        "fallbacks": [{ "by": "testid", "value": "archive-issue-btn" }]
+      },
+      "assertions": [
+        {
+          "id": "crud_a5_count",
+          "mode": "hard",
+          "kind": "text_equals",
+          "target": { "primary": { "by": "testid", "value": "issue-count" } },
+          "expected": "0 active",
+          "acClauseId": "TPL-CRUD#AC-2"
+        },
+        {
+          "id": "crud_a5_con",
+          "mode": "hard",
+          "kind": "console_zero_errors",
+          "expected": true
+        }
+      ]
+    }
+  ],
+  "budget": { "maxStepRetries": 2, "timeoutMs": 20000 }
+}

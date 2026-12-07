@@ -61,6 +61,8 @@ type RunResult struct {
 	StepsTotal           int          `json:"stepsTotal"`
 	DurationMS           int64        `json:"durationMs"`
 	EvidenceManifestPath string       `json:"evidenceManifestPath,omitempty"`
+	AuthStrategy         string       `json:"authStrategy,omitempty"`
+	AuthGuidance         string       `json:"authGuidance,omitempty"`
 	ErrorCode            string       `json:"errorCode,omitempty"`
 	Error                string       `json:"error,omitempty"`
 	Steps                []StepResult `json:"steps,omitempty"`

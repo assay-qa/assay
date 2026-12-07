@@ -51,13 +51,14 @@ type Config struct {
 
 // ProviderConfig defines one named model backend entry in `assay.config.json`.
 type ProviderConfig struct {
-	Type           string  `json:"type"` // "ollama" | "openai-compat" | "gemini" | "vertex" | "anthropic"
+	Type           string  `json:"type"` // "ollama" | "openai-compat" | "gemini" | "vertex" | "anthropic" | "bedrock"
 	Model          string  `json:"model"`
 	BaseURL        string  `json:"baseUrl,omitempty"`
 	APIKeyEnv      string  `json:"apiKeyEnv,omitempty"`
 	Mode           string  `json:"mode,omitempty"`
 	Project        string  `json:"project,omitempty"`
 	Location       string  `json:"location,omitempty"`
+	Region         string  `json:"region,omitempty"`
 	UseProjectPath bool    `json:"useProjectPath,omitempty"`
 	UseJSONSchema  bool    `json:"useJsonSchema,omitempty"`
 	Think          bool    `json:"think,omitempty"`
@@ -148,6 +149,7 @@ func ValidateConfigBytes(data []byte) (*Config, []ConfigValidationError) {
 				"mode":           true,
 				"project":        true,
 				"location":       true,
+				"region":         true,
 				"useProjectPath": true,
 				"useJsonSchema":  true,
 				"think":          true,
@@ -283,7 +285,7 @@ func ValidateConfig(cfg *Config) []ConfigValidationError {
 			if !isValidProviderType(provType) {
 				errs = append(errs, ConfigValidationError{
 					Path:    "/providers/" + name + "/type",
-					Message: fmt.Sprintf("unsupported provider type %q (expected ollama, openai-compat, gemini, vertex, or anthropic)", pc.Type),
+					Message: fmt.Sprintf("unsupported provider type %q (expected ollama, openai-compat, gemini, vertex, anthropic, or bedrock)", pc.Type),
 				})
 			}
 			if strings.TrimSpace(pc.Model) == "" {
@@ -399,7 +401,7 @@ func ValidateConfig(cfg *Config) []ConfigValidationError {
 
 func isValidProviderType(t string) bool {
 	switch t {
-	case "ollama", "openai", "openai-compat", "vllm", "lmstudio", "vercel-ai-gateway", "gemini", "vertex", "anthropic":
+	case "ollama", "openai", "openai-compat", "vllm", "lmstudio", "vercel-ai-gateway", "gemini", "vertex", "anthropic", "bedrock":
 		return true
 	default:
 		return false
@@ -516,6 +518,18 @@ func buildProvider(name string, pc ProviderConfig) (ModelProvider, error) {
 	case "anthropic":
 		return &AnthropicProvider{
 			Model:      pc.Model,
+			BaseURL:    pc.BaseURL,
+			APIKeyEnv:  pc.APIKeyEnv,
+			HTTPClient: client,
+		}, nil
+	case "bedrock":
+		region := strings.TrimSpace(pc.Region)
+		if region == "" {
+			region = strings.TrimSpace(pc.Location)
+		}
+		return &BedrockProvider{
+			Model:      pc.Model,
+			Region:     region,
 			BaseURL:    pc.BaseURL,
 			APIKeyEnv:  pc.APIKeyEnv,
 			HTTPClient: client,

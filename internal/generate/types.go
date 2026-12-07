@@ -21,6 +21,8 @@ const (
 	ErrCodeEphemeralLocator = "ASY-GEN-EPHEMERAL"
 	// ErrCodeInvalidSpec indicates the compiled TestSpec failed static assay.test.v1 validation.
 	ErrCodeInvalidSpec = "ASY-SCHEMA-001"
+	// MaxRole02StepAttempts is the bounded ROLE-02 retry budget per step before pausing for Pick Element takeover (SRS-003).
+	MaxRole02StepAttempts = 3
 )
 
 // Error represents a structured error emitted by internal/generate.
@@ -149,18 +151,22 @@ type Request struct {
 	SelectedACIDs []string                `json:"selectedAcIds,omitempty"`
 	Outlines      []TestOutline           `json:"outlines,omitempty"`
 	DraftOnly     bool                    `json:"draftOnly,omitempty"`
-	RawSnapshot   string                  `json:"rawSnapshot,omitempty"`
-	SnapshotNodes []SnapshotNode          `json:"snapshotNodes,omitempty"`
-	Images        []model.ImageAttachment `json:"images,omitempty"`
+	RawSnapshot         string                  `json:"rawSnapshot,omitempty"`
+	SnapshotNodes       []SnapshotNode          `json:"snapshotNodes,omitempty"`
+	Images              []model.ImageAttachment `json:"images,omitempty"`
+	AllowManualTakeover bool                    `json:"allowManualTakeover,omitempty"`
 }
 
 // StepCompilationMeta captures ROLE-02 provenance and safety metadata for a compiled step.
 type StepCompilationMeta struct {
-	StepID         string  `json:"stepId"`
-	Source         string  `json:"source"`
-	Confidence     float64 `json:"confidence"`
-	RequiresHeaded bool    `json:"requiresHeaded"`
-	Warning        string  `json:"warning,omitempty"`
+	StepID           string  `json:"stepId"`
+	Source           string  `json:"source"`
+	Confidence       float64 `json:"confidence"`
+	RequiresHeaded   bool    `json:"requiresHeaded"`
+	Attempts         int     `json:"attempts,omitempty"`
+	NeedsManualPick  bool    `json:"needsManualPick,omitempty"`
+	ManualPickReason string  `json:"manualPickReason,omitempty"`
+	Warning          string  `json:"warning,omitempty"`
 }
 
 // Result returns parsed ACs, drafted outlines, compiled assay.test.v1 spec, and telemetry.

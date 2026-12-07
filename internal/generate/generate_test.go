@@ -387,3 +387,137 @@ func TestGenerateForwardsDesignImagesAndRejectsInvalid(t *testing.T) {
 		t.Fatalf("expected %s, got %v", ErrCodeInvalidImage, badErr)
 	}
 }
+
+func TestGenerateRetriesRole02AndSucceedsOnLaterAttempt(t *testing.T) {
+	calls := 0
+	role02Spy := &spyProvider{
+		name: "actor-retry",
+		fn: func(req model.RoleRequest) (model.ProviderResponse, error) {
+			calls++
+			if calls == 1 {
+				return model.ProviderResponse{
+					Provider: "actor-retry",
+					Model:    "actor-test",
+					Content: `{
+						"command": "click",
+						"primaryLocator": {"by": "ref", "value": "@e99"},
+						"fallbackLocators": [],
+						"confidence": 0.30,
+						"requiresHeaded": false
+					}`,
+				}, nil
+			}
+			if !strings.Contains(req.UserPrompt, "previousError") {
+				t.Fatalf("expected second attempt prompt to include previousError, got: %s", req.UserPrompt)
+			}
+			return model.ProviderResponse{
+				Provider: "actor-retry",
+				Model:    "actor-test",
+				Content: `{
+					"command": "click",
+					"primaryLocator": {"by": "testid", "value": "save-btn"},
+					"fallbackLocators": [],
+					"confidence": 0.94,
+					"requiresHeaded": false
+				}`,
+			}, nil
+		},
+	}
+
+	router := model.NewRoleRouter(model.RouterOptions{
+		Providers: map[model.RoleID][]model.ModelProvider{
+			model.RoleActor: {role02Spy},
+		},
+	})
+
+	gen := NewGenerator(router, nil)
+	res, err := gen.Generate(context.Background(), Request{
+		ACText: "AC-1: Click Save button",
+		Outlines: []TestOutline{{
+			Title:  "Save changes",
+			ACRefs: []string{"AC-1"},
+			Steps:  []OutlineStep{{Intent: "Click Save", Action: "click", TargetHint: "Save"}},
+		}},
+		RawSnapshot: `- button "Save" [ref=e1] [testid=save-btn]`,
+	})
+	if err != nil {
+		t.Fatalf("expected retry attempt 2 to succeed, got error: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 ROLE-02 attempts, got %d", calls)
+	}
+	var clickMeta *StepCompilationMeta
+	for i := range res.StepMeta {
+		if res.StepMeta[i].Source == "role-02" {
+			clickMeta = &res.StepMeta[i]
+			break
+		}
+	}
+	if clickMeta == nil || clickMeta.StepID != "step_2" || clickMeta.Attempts != 2 || clickMeta.NeedsManualPick {
+		t.Fatalf("unexpected StepCompilationMeta after retry: %+v", res.StepMeta)
+	}
+}
+
+func TestGeneratePausesForManualPickAfterThreeRole02Attempts(t *testing.T) {
+	calls := 0
+	role02Bad := &spyProvider{
+		name: "actor-always-bad",
+		fn: func(req model.RoleRequest) (model.ProviderResponse, error) {
+			calls++
+			return model.ProviderResponse{
+				Provider: "actor-always-bad",
+				Model:    "actor-test",
+				Content: `{
+					"command": "click",
+					"primaryLocator": {"by": "ref", "value": "@e99"},
+					"fallbackLocators": [],
+					"confidence": 0.25,
+					"requiresHeaded": false
+				}`,
+			}, nil
+		},
+	}
+
+	router := model.NewRoleRouter(model.RouterOptions{
+		Providers: map[model.RoleID][]model.ModelProvider{
+			model.RoleActor: {role02Bad},
+		},
+	})
+
+	gen := NewGenerator(router, nil)
+	res, err := gen.Generate(context.Background(), Request{
+		ACText:              "AC-1: Click Save button",
+		AllowManualTakeover: true,
+		Outlines: []TestOutline{{
+			Title:  "Save changes",
+			ACRefs: []string{"AC-1"},
+			Steps:  []OutlineStep{{Intent: "Click Save", Action: "click", TargetHint: "Save"}},
+		}},
+		RawSnapshot: `- button "Cancel" [ref=e1]`,
+	})
+	if err != nil {
+		t.Fatalf("expected AllowManualTakeover=true to pause cleanly instead of erroring, got: %v", err)
+	}
+	if calls != MaxRole02StepAttempts {
+		t.Fatalf("expected %d ROLE-02 attempts, got %d", MaxRole02StepAttempts, calls)
+	}
+	if res.Spec == nil || len(spec.Validate(res.Spec)) != 0 {
+		t.Fatalf("expected valid paused spec, got errors: %+v", spec.Validate(res.Spec))
+	}
+	if strings.Contains(res.SpecJSON, "@e99") {
+		t.Fatalf("paused SpecJSON must not leak ephemeral @e99 ref:\n%s", res.SpecJSON)
+	}
+	if res.CompilerSource != "paused-manual-pick" {
+		t.Fatalf("expected compilerSource paused-manual-pick, got %q", res.CompilerSource)
+	}
+	var pausedMeta *StepCompilationMeta
+	for i := range res.StepMeta {
+		if res.StepMeta[i].NeedsManualPick {
+			pausedMeta = &res.StepMeta[i]
+			break
+		}
+	}
+	if pausedMeta == nil || pausedMeta.Attempts != MaxRole02StepAttempts || pausedMeta.Source != "paused-manual-pick" || pausedMeta.ManualPickReason == "" {
+		t.Fatalf("expected StepCompilationMeta with NeedsManualPick=true and Attempts=3, got %+v", res.StepMeta)
+	}
+}

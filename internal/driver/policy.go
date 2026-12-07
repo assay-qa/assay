@@ -178,7 +178,7 @@ func EffectiveActionPolicy(cfg SessionConfig) *ActionPolicy {
 	return nil
 }
 
-// ValidateSessionContainment checks mandatory pre-session containment invariants such as production --allowed-domains.
+// ValidateSessionContainment checks mandatory pre-session containment invariants such as production --allowed-domains and SRS-005 auth isolation.
 func ValidateSessionContainment(cfg SessionConfig) *PolicyError {
 	pol := EffectiveActionPolicy(cfg)
 	requireDomains := IsProductionEnv(cfg.Env) || (pol != nil && pol.RequireAllowedDomains)
@@ -188,7 +188,170 @@ func ValidateSessionContainment(cfg SessionConfig) *PolicyError {
 			Message: "--env production requires a non-empty --allowed-domains allowlist",
 		}
 	}
+	if _, authErr := ResolveSessionAuth(cfg); authErr != nil {
+		return authErr
+	}
 	return nil
+}
+
+// AuthStrategy identifies the resolved SRS-005 session authentication mechanism.
+type AuthStrategy string
+
+const (
+	AuthStrategyNone      AuthStrategy = "none"
+	AuthStrategyAuthLogin AuthStrategy = "auth_login"
+	AuthStrategyState     AuthStrategy = "state"
+)
+
+// AuthResolution describes the selected authentication strategy and any policy guidance for SRS-005 parity.
+type AuthResolution struct {
+	Strategy       AuthStrategy `json:"strategy"`
+	Profile        string       `json:"profile,omitempty"`
+	StatePath      string       `json:"statePath,omitempty"`
+	FellBackToAuth bool         `json:"fellBackToAuth,omitempty"`
+	Guidance       string       `json:"guidance,omitempty"`
+}
+
+func looksLikeStateFilePath(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasSuffix(lower, ".json") || strings.Contains(trimmed, "/") || strings.Contains(trimmed, "\\")
+}
+
+// ResolveSessionAuth enforces SRS-005 auth profile isolation:
+// agent-browser prohibits combining --allowed-domains with --state or --profile.
+// When --allowed-domains is active, ResolveSessionAuth auto-selects vault `auth login` over `--state`
+// when a vault authProfile is available, and returns actionable ASY-DRV-POLICY guidance on conflicts.
+func ResolveSessionAuth(cfg SessionConfig) (AuthResolution, *PolicyError) {
+	allowed := NormalizeAllowedDomains(cfg.AllowedDomains)
+	hasAllowedDomains := len(allowed) > 0
+	authProfile := strings.TrimSpace(cfg.AuthProfile)
+	authState := strings.TrimSpace(cfg.AuthStatePath)
+	browserProfile := strings.TrimSpace(cfg.BrowserProfile)
+	mode := strings.ToLower(strings.TrimSpace(cfg.AuthMode))
+
+	switch mode {
+	case "", "auto", "auth-login", "auth_login", "vault", "state":
+	default:
+		return AuthResolution{}, &PolicyError{
+			Code:    ErrCodeDriverPolicy,
+			Message: fmt.Sprintf("unsupported authMode %q (expected auto, auth-login, vault, or state)", cfg.AuthMode),
+		}
+	}
+
+	isVaultMode := mode == "auth-login" || mode == "auth_login" || mode == "vault"
+	isStateMode := mode == "state"
+
+	if hasAllowedDomains {
+		if browserProfile != "" {
+			return AuthResolution{}, &PolicyError{
+				Code: ErrCodeDriverPolicy,
+				Message: fmt.Sprintf(
+					"browser profile %q (--profile) cannot be combined with --allowed-domains (%s); use a saved vault profile (`agent-browser auth save <name> --password-stdin`) with `environment.authProfile`, or omit --allowed-domains behind an OS/container egress firewall for SSO/MFA",
+					browserProfile, strings.Join(allowed, ", "),
+				),
+			}
+		}
+
+		if authState != "" {
+			if isStateMode {
+				return AuthResolution{}, &PolicyError{
+					Code: ErrCodeDriverPolicy,
+					Message: fmt.Sprintf(
+						"authMode=state (--state %q) conflicts with --allowed-domains (%s); agent-browser forbids mixing --state with domain allowlists. Switch to --auth-mode=auth-login with a vault `authProfile`, or omit --allowed-domains behind an OS/container egress firewall",
+						authState, strings.Join(allowed, ", "),
+					),
+				}
+			}
+			if authProfile != "" && !looksLikeStateFilePath(authProfile) {
+				return AuthResolution{
+					Strategy:       AuthStrategyAuthLogin,
+					Profile:        authProfile,
+					FellBackToAuth: true,
+					Guidance: fmt.Sprintf(
+						"SRS-005 auth parity: --allowed-domains (%s) cannot combine with --state (%s); auto-selected fresh vault `auth login %s`. Ensure the login URL origin is included in --allowed-domains (for external IdP/SSO/MFA, run --auth-state inside an OS/container egress firewall without --allowed-domains).",
+						strings.Join(allowed, ", "), authState, authProfile,
+					),
+				}, nil
+			}
+			return AuthResolution{}, &PolicyError{
+				Code: ErrCodeDriverPolicy,
+				Message: fmt.Sprintf(
+					"authStatePath / --state (%q) cannot be combined with --allowed-domains (%s); configure a named vault `environment.authProfile` (`agent-browser auth save <name> --password-stdin`) for automatic `auth login`, or run --state inside an OS/container egress firewall without --allowed-domains",
+					authState, strings.Join(allowed, ", "),
+				),
+			}
+		}
+
+		if authProfile != "" {
+			if looksLikeStateFilePath(authProfile) || isStateMode {
+				return AuthResolution{}, &PolicyError{
+					Code: ErrCodeDriverPolicy,
+					Message: fmt.Sprintf(
+						"authProfile %q resolves to state restoration and conflicts with --allowed-domains (%s); use a named vault profile (`agent-browser auth save <name> --password-stdin`) for `auth login`, or omit --allowed-domains behind an OS/container egress firewall",
+						authProfile, strings.Join(allowed, ", "),
+					),
+				}
+			}
+			return AuthResolution{
+				Strategy: AuthStrategyAuthLogin,
+				Profile:  authProfile,
+				Guidance: fmt.Sprintf(
+					"SRS-005 auth parity: using fresh vault `auth login %s` under --allowed-domains (%s) instead of --state; ensure the login page origin is in --allowed-domains.",
+					authProfile, strings.Join(allowed, ", "),
+				),
+			}, nil
+		}
+
+		return AuthResolution{Strategy: AuthStrategyNone}, nil
+	}
+
+	// No --allowed-domains allowlist active.
+	if isVaultMode {
+		if authProfile == "" || looksLikeStateFilePath(authProfile) {
+			return AuthResolution{}, &PolicyError{
+				Code:    ErrCodeDriverPolicy,
+				Message: "authMode=auth-login requires a named vault `authProfile` (not a .json state path)",
+			}
+		}
+		return AuthResolution{Strategy: AuthStrategyAuthLogin, Profile: authProfile}, nil
+	}
+
+	if isStateMode {
+		if authState != "" {
+			return AuthResolution{Strategy: AuthStrategyState, StatePath: authState}, nil
+		}
+		if looksLikeStateFilePath(authProfile) {
+			return AuthResolution{Strategy: AuthStrategyState, StatePath: authProfile}, nil
+		}
+		return AuthResolution{}, &PolicyError{
+			Code:    ErrCodeDriverPolicy,
+			Message: "authMode=state requires --auth-state / environment.authStatePath (or a .json state path)",
+		}
+	}
+
+	if authState != "" {
+		if authProfile != "" && !looksLikeStateFilePath(authProfile) {
+			return AuthResolution{
+				Strategy:  AuthStrategyState,
+				StatePath: authState,
+				Guidance:  fmt.Sprintf("SRS-005 auth parity: restoring encrypted --state %q (no --allowed-domains active); vault `authProfile` %q will be used automatically if --allowed-domains is enabled.", authState, authProfile),
+			}, nil
+		}
+		return AuthResolution{Strategy: AuthStrategyState, StatePath: authState}, nil
+	}
+
+	if authProfile != "" {
+		if looksLikeStateFilePath(authProfile) {
+			return AuthResolution{Strategy: AuthStrategyState, StatePath: authProfile}, nil
+		}
+		return AuthResolution{Strategy: AuthStrategyAuthLogin, Profile: authProfile}, nil
+	}
+
+	return AuthResolution{Strategy: AuthStrategyNone}, nil
 }
 
 // ValidateURLAllowed checks whether rawURL satisfies an active domain allowlist (including wildcard subdomains).

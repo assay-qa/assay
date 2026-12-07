@@ -379,6 +379,29 @@ func checkOneProvider(name string, pc model.ProviderConfig, client *http.Client)
 		}
 		return chk
 
+	case "bedrock":
+		if envName := strings.TrimSpace(pc.APIKeyEnv); envName != "" {
+			if strings.TrimSpace(os.Getenv(envName)) != "" {
+				chk.Ready = true
+				chk.Detail = fmt.Sprintf("env %s set", envName)
+				return chk
+			}
+			chk.Detail = fmt.Sprintf("missing env %s", envName)
+			return chk
+		}
+		if strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK")) != "" {
+			chk.Ready = true
+			chk.Detail = "env AWS_BEARER_TOKEN_BEDROCK set"
+			return chk
+		}
+		if strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")) != "" && strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")) != "" {
+			chk.Ready = true
+			chk.Detail = "env AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY set"
+			return chk
+		}
+		chk.Detail = "missing env AWS_BEARER_TOKEN_BEDROCK or AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY"
+		return chk
+
 	default:
 		candidates := providerKeyEnvCandidates(typ, pc.APIKeyEnv)
 		for _, envName := range candidates {

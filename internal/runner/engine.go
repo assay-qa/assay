@@ -46,6 +46,9 @@ type Options struct {
 	BaseURL          string
 	AllowedDomains   []string
 	ActionPolicy     *driver.ActionPolicy
+	AuthStatePath    string
+	BrowserProfile   string
+	AuthMode         string
 	Headed           bool
 	SkipSoft         bool
 	StrictSoft       bool
@@ -208,6 +211,9 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 			BaseURL:        baseURL,
 			AllowedDomains: effectiveAllowedDomains,
 			ActionPolicy:   effectivePolicy,
+			AuthStatePath:  strings.TrimSpace(r.opts.AuthStatePath),
+			BrowserProfile: strings.TrimSpace(r.opts.BrowserProfile),
+			AuthMode:       strings.TrimSpace(r.opts.AuthMode),
 			Headed:         r.opts.Headed,
 			DefaultTimeout: r.opts.DefaultTimeout,
 			ProbeTimeout:   r.opts.ProbeTimeout,
@@ -217,11 +223,35 @@ func (r *DeterministicRunner) Execute(ctx context.Context, s *spec.TestSpec) (ou
 		}
 		if s.Environment != nil {
 			cfg.AuthProfile = s.Environment.AuthProfile
+			if cfg.AuthStatePath == "" {
+				cfg.AuthStatePath = strings.TrimSpace(s.Environment.AuthStatePath)
+			}
+			if cfg.AuthMode == "" {
+				cfg.AuthMode = strings.TrimSpace(s.Environment.AuthMode)
+			}
 			cfg.AppName = s.Environment.AppName
 			cfg.DesktopArgs = append([]string(nil), s.Environment.DesktopArgs...)
 			cfg.CleanupCloseApp = s.Environment.CleanupCloseApp
 			cfg.NetworkMocks = s.Environment.NetworkMocks
 		}
+		for _, st := range s.Steps {
+			if strings.EqualFold(strings.TrimSpace(st.Action), "auth_login") {
+				cfg.DeferAuthLoginToStep = true
+				break
+			}
+		}
+		authRes, authErr := driver.ResolveSessionAuth(cfg)
+		if authErr != nil {
+			out.FinalState = StateAborted
+			out.ErrorCode = authErr.Code
+			out.Error = authErr.Error()
+			out.DurationMS = time.Since(started).Milliseconds()
+			return out, nil
+		}
+		if authRes.Strategy != "" && authRes.Strategy != driver.AuthStrategyNone {
+			out.AuthStrategy = string(authRes.Strategy)
+		}
+		out.AuthGuidance = authRes.Guidance
 		cfgDrv.ConfigureSession(cfg)
 	}
 

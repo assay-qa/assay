@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ApprovalItem, ApproverRole } from '../types/assay';
 import { evidenceArtifactURL } from '../lib/api';
+import { lookupErrorCode } from '../lib/errorCatalog';
 
 interface HealDiffModalProps {
   item: ApprovalItem;
@@ -10,14 +11,73 @@ interface HealDiffModalProps {
   onDecide: (approvalId: string, decision: 'APPROVE' | 'REJECT', role: ApproverRole, comment: string) => Promise<void>;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: HealDiffModalProps) {
   const draft = item.draft;
   const requiresLead = Boolean(draft.risk?.requiresLeadApproval || draft.proposal?.requiresLeadApproval);
   const [role, setRole] = useState<ApproverRole>('analyst');
   const [comment, setComment] = useState('');
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeButtonRef.current?.focus();
+
+    return () => {
+      if (previousFocusRef.current && document.contains(previousFocusRef.current)) {
+        previousFocusRef.current.focus();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (!busy) {
+          e.preventDefault();
+          onClose();
+        }
+        return;
+      }
+
+      if (e.key !== 'Tab' || !dialogRef.current) {
+        return;
+      }
+
+      const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusable.length === 0) {
+        e.preventDefault();
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+
+      if (e.shiftKey) {
+        if (active === first || !dialogRef.current.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !dialogRef.current.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [busy, onClose]);
+
   const analystBlockedOnExpectation = requiresLead && role !== 'lead';
   const diffLines = (draft.unifiedDiff ?? '').split('\n');
+  const leadDiag = lookupErrorCode('ASY-AUTH-LEAD_REQ');
+  const errorDiag = lookupErrorCode(errorMessage);
 
   const screenshotRel =
     draft.failingStepId && item.bundleDir
@@ -25,10 +85,16 @@ export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: H
       : undefined;
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Approval-Gated Heal Diff Review">
-      <div className="modal-card">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="heal-diff-title"
+      aria-describedby="heal-diff-desc"
+    >
+      <div className="modal-card" ref={dialogRef}>
         <div className="pane-header">
-          <h2 className="pane-title">
+          <h2 id="heal-diff-title" className="pane-title">
             Proposed Heal: {draft.failingStepId || draft.proposal?.stepId || draft.testId}
           </h2>
           <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
@@ -36,28 +102,43 @@ export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: H
               {draft.risk?.effectivePatchType || draft.proposal?.patchType || 'LOCATOR_UPDATE'} (
               {requiresLead ? 'Lead Gate' : 'Analyst Gate'})
             </span>
-            <button type="button" className="btn-secondary" onClick={onClose}>
+            <button ref={closeButtonRef} type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
               Close
             </button>
           </div>
         </div>
 
-        <div className="modal-body">
+        <div className="modal-body" id="heal-diff-desc">
           {requiresLead && (
             <div className="lead-banner" role="alert">
-              Requires QA Lead Approval to Merge (ASY-AUTH-LEAD_REQ): this patch modifies test expectations or assertions.
+              <div>
+                Requires QA Lead Approval to Merge (ASY-AUTH-LEAD_REQ): this patch modifies test expectations or
+                assertions.
+              </div>
+              {leadDiag && (
+                <div style={{ fontWeight: 400, marginTop: 4 }}>
+                  {leadDiag.nextAction}
+                </div>
+              )}
             </div>
           )}
 
           {errorMessage && (
-            <div className="notice-bar error">
-              <span>{errorMessage}</span>
+            <div className="notice-bar error" role="alert">
+              <div>
+                <div>{errorMessage}</div>
+                {errorDiag && (
+                  <div style={{ marginTop: 4 }}>
+                    <strong>{errorDiag.title}:</strong> {errorDiag.nextAction}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
           <div className="crop-grid">
             <div className="crop-box">
-              <h4>Failure Capture & Target Context</h4>
+              <h3>Failure Capture &amp; Target Context</h3>
               {screenshotRel ? (
                 <img
                   src={evidenceArtifactURL(draft.runId, screenshotRel)}
@@ -71,7 +152,7 @@ export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: H
               )}
             </div>
             <div className="crop-box">
-              <h4>ROLE-06 Rationale & Cited Ref</h4>
+              <h3>ROLE-06 Rationale &amp; Cited Ref</h3>
               <p style={{ margin: '0 0 6px', fontSize: 'var(--text-sm)' }}>
                 {draft.proposal?.rationale || 'Proposed locator update'}
               </p>
@@ -140,7 +221,7 @@ export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: H
               disabled={busy}
               onClick={() => void onDecide(item.id, 'REJECT', role, comment || 'Rejected in Studio')}
             >
-              Reject & Mark Bug
+              Reject &amp; Mark Bug
             </button>
             <button
               type="button"

@@ -31,13 +31,37 @@ flowchart LR
 
 - **Deterministic Replay First (`ADR-001`):** Hard assertions (`text`, `url`, `network_status`, `console_zero_errors`, `a11y_zero_violations`, Core Web Vitals, pixel diff, desktop AX assertions) evaluate in Go at `$0` LLM cost.
 - **Single Static Go Binary + Embedded React Studio (`ADR-002`):** Core CLI, runner, drivers, Model SPI, evidence scrubber, integrations, OpenTelemetry exporter, and Studio gateway ship in one static binary (`-tags embed_studio`) with Draft 2020-12 JSON Schemas in [`schemas/`](./schemas/).
-- **Pluggable Intelligence (`TSD-MOD-05`):** Bind local OSS inference (`Ollama`, `vLLM`, `LM Studio`) or commercial APIs (`Gemini`, `Vertex AI`, `OpenAI`, `Anthropic`, Vercel AI Gateway) behind strict role schemas (`ROLE-01`..`ROLE-07`), cost caps (`ASY-COST-CAP`), and ADR-009 prompt-injection nonces.
+- **Pluggable Intelligence (`TSD-MOD-05`):** Bind local OSS inference (`Ollama`, `vLLM`, `LM Studio`) or commercial APIs (`Gemini`, `Vertex AI`, `OpenAI`, `Anthropic`, `AWS Bedrock`, Vercel AI Gateway) behind strict role schemas (`ROLE-01`..`ROLE-07`), cost caps (`ASY-COST-CAP`), and ADR-009 prompt-injection nonces.
 - **Two-Tier Human Governance (`ADR-007`):** `ROLE-06` self-healing drafts RFC 6902 JSON Patches with dry-run replay verification and requires explicit QA Analyst or QA Lead approval before mutating any spec.
 - **Production Read-Only Containment:** Running with `--env production` enforces `metadata.readOnlySafe: true`, non-empty `--allowed-domains`, and read-only action policies (`ASY-DRV-POLICY`).
 
 ---
 
 ## Quickstart
+
+### Installation
+
+**Quick-install script (macOS & Linux):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/assay-qa/assay/main/scripts/install.sh | sh
+```
+
+Optional environment variables: `ASSAY_VERSION=v0.1.0` and `ASSAY_INSTALL_DIR=/usr/local/bin`.
+
+**Homebrew (macOS & Linux):**
+
+```bash
+brew install assay-qa/tap/assay
+```
+
+**Container (`ghcr.io/assay-qa/assay-runner`):**
+
+```bash
+docker run --rm ghcr.io/assay-qa/assay-runner:latest doctor
+```
+
+**Build from source:**
 
 ### Prerequisites
 
@@ -63,10 +87,13 @@ make build
 ./bin/assay doctor
 
 # Validate test specs and model config against canonical JSON schemas
-./bin/assay validate assay.config.json examples/*.assay.json
+./bin/assay validate assay.config.json examples/*.assay.json examples/templates/*/*.assay.json
+
+# Or validate and execute the copy-paste GTM Hero Starter Suites end-to-end
+./scripts/smoke-templates.sh
 
 # Launch local Authoring Studio (SCR-01..SCR-05)
-./bin/assay studio --url http://127.0.0.1:3000
+./bin/assay studio --base-url http://127.0.0.1:3000
 
 # Draft specs from Acceptance Criteria (ROLE-01/ROLE-02) or explore routes (PRD-021)
 ./bin/assay generate --ac-file docs/ac.md --url http://127.0.0.1:3000 --config assay.config.json
@@ -120,6 +147,16 @@ make build
     post-pr-comment: 'true'
 ```
 
+### GTM Hero Starter Suites (`examples/templates/`)
+
+Ready-to-run starter templates (`BRD §6.1`) with an included local fixture server (`examples/templates/fixture-server.mjs`):
+
+- **Next.js Auth + Checkout:** [`examples/templates/nextjs-auth-checkout/auth-checkout.assay.json`](./examples/templates/nextjs-auth-checkout/auth-checkout.assay.json) — masked credentials (`isSecret: true`), analytics abort mocks, promo calculation, and checkout verification.
+- **Linear-Style Issue CRUD:** [`examples/templates/linear-crud/issue-crud.assay.json`](./examples/templates/linear-crud/issue-crud.assay.json) — issue creation (`POST` 201), state transition (`Todo -> In Progress`), and archive cleanup.
+- **Electron Desktop Export:** [`examples/templates/electron-desktop-export/desktop-export.assay.json`](./examples/templates/electron-desktop-export/desktop-export.assay.json) — hybrid Electron CDP + native OS Save sheet automation.
+
+Run the local smoke check across the templates via `./scripts/smoke-templates.sh`, or see [`examples/templates/README.md`](./examples/templates/README.md).
+
 ### CI Docker Image (`ghcr.io/assay-qa/assay-runner`)
 
 Multi-arch (`linux/amd64`, `linux/arm64`) runner image bundling the static `assay` binary (with embedded Studio SPA), `agent-browser`, Chromium dependencies, `ffmpeg`, `xvfb`, and Apache-2.0/`NOTICE` attributions ([`Dockerfile`](./Dockerfile)).
@@ -168,7 +205,9 @@ assay/
 
 - [Architecture & Module Map](./docs/architecture.md)
 - [Test Spec DSL (`assay.test.v1`, `assay.config.v1`) & Error Taxonomy](./docs/spec-dsl.md)
+- [v0.1.0 Golden Eval Benchmark Report (`52` Cases)](./docs/eval-benchmark-v0.1.0.md)
 - [Architecture Decision Records (`ADR-001`..`ADR-011`)](./docs/adr/README.md)
+- [Changelog](./CHANGELOG.md)
 - [Contributing Guide](./CONTRIBUTING.md)
 - [Security Policy](./SECURITY.md)
 
@@ -176,4 +215,4 @@ assay/
 
 ## License & Upstream Attribution
 
-Assay is licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) for attribution notices covering upstream dependencies (`agent-browser`, `agent-desktop`, and vendored `axe-core`) when building container images or redistributable bundles.
+Assay is licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for attribution notices covering upstream dependencies (`agent-browser`, `agent-desktop`, and vendored `axe-core`) when building container images or redistributable bundles.

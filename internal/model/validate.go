@@ -312,12 +312,20 @@ func hasKey(m map[string]any, key string) bool {
 // RoleSchema returns a compact JSON Schema for the given role to pass to structured-output providers.
 func RoleSchema(role RoleID) json.RawMessage {
 	switch role {
+	case RolePlanner:
+		return json.RawMessage(`{"type":"object","required":["outlines"],"properties":{"outlines":{"type":"array","items":{"type":"object","required":["title","acRefs","steps"],"properties":{"title":{"type":"string"},"acRefs":{"type":"array","items":{"type":"string"}},"steps":{"type":"array","items":{"type":"object","required":["intent","action"],"properties":{"intent":{"type":"string"},"action":{"type":"string"},"targetHint":{"type":"string"},"inputValue":{"type":"string"}}}}}}}}}`)
+	case RoleActor:
+		return json.RawMessage(`{"type":"object","required":["command","primaryLocator","fallbackLocators","confidence","requiresHeaded"],"properties":{"command":{"type":"string"},"primaryLocator":{"type":"object"},"fallbackLocators":{"type":"array","items":{"type":"object"}},"confidence":{"type":"number"},"requiresHeaded":{"type":"boolean"}}}`)
+	case RoleVisualVerifier:
+		return json.RawMessage(`{"type":"object","required":["verdict","confidence","regionBoxes","citedDiffMetrics","reasoning"],"properties":{"verdict":{"type":"string","enum":["PASS","FAIL","INCONCLUSIVE"]},"confidence":{"type":"number"},"regionBoxes":{"type":"array","items":{"type":"object","required":["x","y","w","h"],"properties":{"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"}}}},"citedDiffMetrics":{"type":"array","items":{"type":"string"}},"reasoning":{"type":"string"}}}`)
 	case RoleAssertionJudge:
 		return json.RawMessage(`{"type":"object","additionalProperties":false,"required":["verdict","confidence","citedEvidenceIds","reasoning"],"properties":{"verdict":{"type":"string","enum":["PASS","FAIL","INCONCLUSIVE"]},"confidence":{"type":"number"},"citedEvidenceIds":{"type":"array","items":{"type":"string"}},"reasoning":{"type":"string"}}}`)
 	case RoleFailureTriager:
 		return json.RawMessage(`{"type":"object","additionalProperties":false,"required":["category","confidence","summary","citedEvidenceIds","isExpectationBroken","recommendedNextAction"],"properties":{"category":{"type":"string","enum":["PRODUCT_BUG","UI_DRIFT","FLAKE","ENV_DATA","MODEL_ERROR"]},"confidence":{"type":"number"},"summary":{"type":"string"},"citedEvidenceIds":{"type":"array","items":{"type":"string"}},"isExpectationBroken":{"type":"boolean"},"recommendedNextAction":{"type":"string"}}}`)
 	case RoleSelfHealer:
 		return json.RawMessage(`{"type":"object","additionalProperties":false,"required":["patchType","requiresLeadApproval","stepId","jsonPatchOps","rationale","citedRef"],"properties":{"patchType":{"type":"string","enum":["LOCATOR_UPDATE","STEP_SPLIT","EXPECTATION_CHANGE"]},"requiresLeadApproval":{"type":"boolean"},"stepId":{"type":"string"},"jsonPatchOps":{"type":"array","items":{"type":"object","required":["op","path"],"properties":{"op":{"type":"string","enum":["replace","add","remove"]},"path":{"type":"string"},"value":{}}}},"rationale":{"type":"string"},"citedRef":{"type":"string"}}}`)
+	case RoleCoverageMapper:
+		return json.RawMessage(`{"type":"object","required":["mappings"],"properties":{"mappings":{"type":"array","items":{"type":"object","required":["acId","coverageState","matchedTestIds","missingClauses"],"properties":{"acId":{"type":"string"},"coverageState":{"type":"string","enum":["COVERED","PARTIAL","UNCOVERED"]},"matchedTestIds":{"type":"array","items":{"type":"string"}},"missingClauses":{"type":"array","items":{"type":"string"}}}}}}}`)
 	default:
 		return json.RawMessage(`{"type":"object"}`)
 	}

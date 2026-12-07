@@ -366,4 +366,43 @@ func TestDeepDoctorCommand(t *testing.T) {
 			t.Fatalf("expected Ready=false & ModelSPI.Valid=true, got %+v", rep2)
 		}
 	})
+
+	t.Run("bedrock_provider_readiness_with_sigv4_or_bearer", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		bedrockCfg := `{
+			"schemaVersion": "assay.config.v1",
+			"providers": {
+				"aws": {"type": "bedrock", "model": "us.anthropic.claude-sonnet-4-20250514-v1:0", "region": "us-east-1"}
+			},
+			"roles": {
+				"ROLE-05": {"primary": "aws"}
+			}
+		}`
+		cfgPath := writeConfig(t, tmpDir, bedrockCfg)
+		deps := Dependencies{LookPath: mockLookPath, DoctorRunner: healthyRunner}
+
+		// Missing credentials -> Ready=false (exit 2).
+		t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "")
+		t.Setenv("AWS_ACCESS_KEY_ID", "")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "")
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"doctor", "--config", cfgPath, "--json"}, &out, &errBuf, deps)
+		if code != ExitConfigOrInfra {
+			t.Fatalf("expected exit %d without Bedrock credentials, got %d", ExitConfigOrInfra, code)
+		}
+
+		// SigV4 credentials set -> Ready=true (exit 0) without leaking secret.
+		const secretCanary = "wJalrXUtnFEMI-bedrock-secret-canary"
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", secretCanary)
+		out.Reset()
+		errBuf.Reset()
+		code = ExecuteWithDeps([]string{"doctor", "--config", cfgPath, "--json"}, &out, &errBuf, deps)
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 with SigV4 credentials, got %d (out=%s err=%s)", code, out.String(), errBuf.String())
+		}
+		if strings.Contains(out.String(), secretCanary) {
+			t.Fatalf("doctor output leaked AWS_SECRET_ACCESS_KEY")
+		}
+	})
 }

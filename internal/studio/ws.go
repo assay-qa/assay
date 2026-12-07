@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/assay-qa/assay/internal/cloud"
 )
 
 const (
@@ -333,11 +335,12 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, ErrCodeOriginMismatch, "forbidden Origin header")
 		return
 	}
-	sid, ok := s.auth.ValidateSession(r)
+	sid, _, ok := s.auth.ValidateSessionIdentity(r)
 	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "valid Studio session cookie required")
 		return
 	}
+	wsIdent, _ := s.auth.SessionIdentity(sid)
 	ticket := r.URL.Query().Get("ticket")
 	if !s.auth.ConsumeWSTicket(ticket, sid) {
 		writeJSONError(w, http.StatusForbidden, ErrCodeTicketInvalid, "invalid, expired, or already-used WebSocket ticket")
@@ -413,13 +416,23 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if op == wsOpText {
-			if ev, matched := parseInputTapEvent(payload); matched && s.tap.Recording() {
-				step, recorded, tapErr := s.tap.Correlate(ctx, ev)
-				if tapErr == nil && recorded {
+			if ev, matched := parseInputTapEvent(payload); matched {
+				if cErr := cloud.Authorize(wsIdent, cloud.PermRunsWrite); cErr != nil {
 					_ = sendWSJSON(clientWS, map[string]any{
-						"type": "recorded_step",
-						"step": step,
+						"type":      "rbac_error",
+						"errorCode": cErr.Code,
+						"error":     cErr.Message,
 					})
+					continue
+				}
+				if s.tap.Recording() {
+					step, recorded, tapErr := s.tap.Correlate(ctx, ev)
+					if tapErr == nil && recorded {
+						_ = sendWSJSON(clientWS, map[string]any{
+							"type": "recorded_step",
+							"step": step,
+						})
+					}
 				}
 			}
 		}

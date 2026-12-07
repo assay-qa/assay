@@ -63,6 +63,32 @@ func TestPostgresMigrationsCoverSRSSchemaEntities(t *testing.T) {
 			t.Fatalf("migration %s missing %q", files[0], want)
 		}
 	}
+
+	var foundGov bool
+	for _, f := range files {
+		if f == "003_enterprise_governance.sql" {
+			foundGov = true
+			govSQL, gErr := MigrationSQL(f)
+			if gErr != nil {
+				t.Fatalf("MigrationSQL(%s): %v", f, gErr)
+			}
+			for _, want := range []string{
+				"CREATE TABLE IF NOT EXISTS sso_providers",
+				"CREATE TABLE IF NOT EXISTS scim_users",
+				"CREATE TABLE IF NOT EXISTS scim_groups",
+				"CREATE TABLE IF NOT EXISTS audit_log",
+				"trg_audit_log_immutable",
+				"CREATE TABLE IF NOT EXISTS release_signoffs",
+			} {
+				if !strings.Contains(govSQL, want) {
+					t.Fatalf("migration %s missing %q", f, want)
+				}
+			}
+		}
+	}
+	if !foundGov {
+		t.Fatalf("expected 003_enterprise_governance.sql in MigrationFiles(), got %v", files)
+	}
 }
 
 func TestCloudControlPlaneMultiTenantIsolationAndApprovalGate(t *testing.T) {

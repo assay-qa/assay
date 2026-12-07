@@ -521,7 +521,50 @@ export interface CoverageResponse {
   acFile?: string;
 }
 
-export type SeatRole = 'viewer' | 'analyst' | 'lead' | 'admin';
+export type SeatRole = 'viewer' | 'author' | 'analyst' | 'lead' | 'admin';
+
+export interface AuditVerificationReport {
+  valid: boolean;
+  checkedCount: number;
+  firstTamperedSeq?: number;
+  headSeq: number;
+  headHash: string;
+  error?: string;
+}
+
+export interface ReleaseSignOffPack {
+  schemaVersion: string;
+  signOffId: string;
+  tenantId: string;
+  suiteId?: string;
+  releaseTag: string;
+  buildSha: string;
+  generatedAtUtc: string;
+  signedByActor: string;
+  signedByRole: string;
+  acSummary: {
+    totalAcs: number;
+    coveredPassing: number;
+    coveredFailing: number;
+    quarantined: number;
+    partial: number;
+    uncovered: number;
+    coveragePct: number;
+  };
+  auditProof: {
+    chainValid: boolean;
+    totalAuditEvents: number;
+    headSeq: number;
+    headHash: string;
+  };
+  contentSha256: string;
+  signature: {
+    algorithm: string;
+    keyId: string;
+    publicKeyB64: string;
+    signatureB64: string;
+  };
+}
 
 export interface TrendPoint {
   date: string;

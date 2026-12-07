@@ -41,6 +41,10 @@ func runCloud(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		return runCloudEnqueue(rest, stdout, stderr, deps)
 	case "workers":
 		return runCloudWorkers(rest, stdout, stderr, deps)
+	case "audit-verify":
+		return runCloudAuditVerify(rest, stdout, stderr, deps)
+	case "signoff":
+		return runCloudSignOff(rest, stdout, stderr, deps)
 	default:
 		fmt.Fprintf(stderr, "cloud: unknown subcommand %q\n\n", sub)
 		printCloudUsage(stderr)
@@ -58,6 +62,8 @@ Subcommands:
   purge-expired    Trigger 90-day hosted Evidence Bundle expiry cleanup
   enqueue          Enqueue test specs into the distributed multi-OS shard queue
   workers          List registered Linux web and macOS/Windows desktop pool workers
+  audit-verify     Verify tamper-evident hash-chained Audit Log integrity (SRS-027)
+  signoff          Export or verify cryptographically signed Release Sign-Off packs (JSON / PDF)
 `)
 }
 
@@ -72,6 +78,10 @@ func runCloudServe(args []string, stdout, stderr io.Writer) int {
 	endpoint := fs.String("storage-endpoint", "", "Optional S3/GCS endpoint override")
 	localRoot := fs.String("local-storage-dir", filepath.Join(".assay", "cloud-objects"), "Root directory when storage-provider=local")
 	retentionDays := fs.Int("retention-days", cloud.DefaultHostedRetentionDays, "Hosted Evidence Bundle retention window in days (default 90)")
+	strictAudit := fs.Bool("strict-audit", false, "Enable SRS-027 ASY-AUD-001 fail-closed strict compliance audit mode")
+	auditLogFile := fs.String("audit-log-file", strings.TrimSpace(os.Getenv("ASSAY_AUDIT_LOG_FILE")), "Optional append-only JSONL audit log file path")
+	slackWebhook := fs.String("slack-webhook", strings.TrimSpace(os.Getenv("ASSAY_SLACK_WEBHOOK")), "Optional Slack webhook URL for QA Lead approval escalation")
+	teamsWebhook := fs.String("teams-webhook", strings.TrimSpace(os.Getenv("ASSAY_TEAMS_WEBHOOK")), "Optional MS Teams webhook URL for QA Lead approval escalation")
 	var tokenPairs stringSliceFlag
 	fs.Var(&tokenPairs, "tenant-token", "Bearer token mapping formatted as token=tenantId[:role[:actor]] (repeatable)")
 
@@ -113,9 +123,25 @@ func runCloudServe(args []string, stdout, stderr io.Writer) int {
 		store = cloud.NewMemoryStore(0)
 	}
 
+	var auditSink cloud.AuditSink
+	if strings.TrimSpace(*auditLogFile) != "" {
+		fsink, sErr := cloud.NewFileAuditSink(strings.TrimSpace(*auditLogFile))
+		if sErr != nil {
+			fmt.Fprintf(stderr, "cloud serve: %v\n", sErr)
+			return ExitConfigOrInfra
+		}
+		auditSink = fsink
+	}
+
 	srv, err := cloud.NewServer(cloud.ServerConfig{
-		Store:        store,
-		TenantTokens: tokens,
+		Store:            store,
+		TenantTokens:     tokens,
+		AuditSink:        auditSink,
+		StrictCompliance: *strictAudit,
+		EscalationWebhooks: cloud.EscalationWebhookConfig{
+			SlackWebhookURL: strings.TrimSpace(*slackWebhook),
+			TeamsWebhookURL: strings.TrimSpace(*teamsWebhook),
+		},
 		StorageConfig: cloud.ObjectStorageConfig{
 			Provider:        strings.TrimSpace(*storageProvider),
 			Bucket:          strings.TrimSpace(*bucket),
@@ -422,6 +448,203 @@ func runCloudWorkers(args []string, stdout, stderr io.Writer, deps Dependencies)
 		fmt.Fprintf(stdout, "%-18s os=%-8s status=%-8s active=%d/%d drivers=%s\n",
 			w.WorkerID, w.OS, w.Status, w.ActiveShards, w.MaxConcurrency, strings.Join(w.Drivers, ","))
 	}
+	return ExitOK
+}
+
+func runCloudAuditVerify(args []string, stdout, stderr io.Writer, deps Dependencies) int {
+	fs := flag.NewFlagSet("cloud audit-verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	auditFile := fs.String("file", "", "Verify local append-only NDJSON audit log file offline")
+	serverURL := fs.String("server", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_URL")), "Team Cloud Control Plane base URL")
+	token := fs.String("token", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_TOKEN")), "Bearer tenant token (Lead/Admin)")
+	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return ExitConfigOrInfra
+	}
+
+	var rep cloud.AuditVerificationReport
+	if strings.TrimSpace(*auditFile) != "" {
+		sink, err := cloud.NewFileAuditSink(strings.TrimSpace(*auditFile))
+		if err != nil {
+			fmt.Fprintf(stderr, "cloud audit-verify: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		entries, err := sink.ListAll(context.Background())
+		if err != nil {
+			fmt.Fprintf(stderr, "cloud audit-verify: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		rep = cloud.VerifyAuditChain(entries)
+	} else {
+		if strings.TrimSpace(*serverURL) == "" {
+			fmt.Fprintln(stderr, "Usage: assay cloud audit-verify (--file <audit.jsonl> | --server <url> --token <token>) [--json]")
+			return ExitConfigOrInfra
+		}
+		client := deps.CloudHTTPClient
+		if client == nil {
+			client = &http.Client{Timeout: 30 * time.Second}
+		}
+		endpoint := strings.TrimRight(strings.TrimSpace(*serverURL), "/") + "/api/v1/audit/verify"
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
+		if err != nil {
+			fmt.Fprintf(stderr, "cloud audit-verify: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		if strings.TrimSpace(*token) != "" {
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*token))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			fmt.Fprintf(stderr, "cloud audit-verify: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			fmt.Fprintf(stderr, "cloud audit-verify: HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(raw)))
+			return ExitConfigOrInfra
+		}
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			fmt.Fprintf(stderr, "cloud audit-verify: parse response: %v\n", err)
+			return ExitConfigOrInfra
+		}
+	}
+
+	if *jsonOut {
+		_ = writeJSON(stdout, rep)
+	} else if rep.Valid {
+		fmt.Fprintf(stdout, "AUDIT CHAIN VALID: checked=%d headSeq=%d headHash=%s\n", rep.CheckedCount, rep.HeadSeq, rep.HeadHash)
+	} else {
+		fmt.Fprintf(stderr, "AUDIT CHAIN INVALID: firstTamperedSeq=%d err=%s\n", rep.FirstTamperedSeq, rep.Error)
+	}
+	if !rep.Valid {
+		return ExitTestFail
+	}
+	return ExitOK
+}
+
+func runCloudSignOff(args []string, stdout, stderr io.Writer, deps Dependencies) int {
+	fs := flag.NewFlagSet("cloud signoff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	verifyPath := fs.String("verify", "", "Verify a signed Release Sign-Off JSON file offline")
+	serverURL := fs.String("server", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_URL")), "Team Cloud Control Plane base URL")
+	token := fs.String("token", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_TOKEN")), "Bearer tenant token (Lead/Admin)")
+	releaseTag := fs.String("release-tag", "", "Release tag (e.g. v0.1.0)")
+	buildSHA := fs.String("build-sha", "", "Git build commit SHA digest")
+	suiteID := fs.String("suite", "", "Optional suite ID filter")
+	outJSON := fs.String("out", "", "Optional file path to write JSON Release Sign-Off pack")
+	outPDF := fs.String("pdf", "", "Optional file path to write PDF Release Sign-Off summary")
+	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return ExitConfigOrInfra
+	}
+
+	if strings.TrimSpace(*verifyPath) != "" {
+		raw, err := os.ReadFile(strings.TrimSpace(*verifyPath))
+		if err != nil {
+			fmt.Fprintf(stderr, "cloud signoff --verify: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		var pack cloud.ReleaseSignOffPack
+		if err := json.Unmarshal(raw, &pack); err != nil {
+			fmt.Fprintf(stderr, "cloud signoff --verify: invalid JSON: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		valid, vErr := cloud.VerifyReleaseSignOffPack(pack)
+		if *jsonOut {
+			errMsg := ""
+			if vErr != nil {
+				errMsg = vErr.Error()
+			}
+			_ = writeJSON(stdout, map[string]any{
+				"valid":         valid,
+				"signOffId":     pack.SignOffID,
+				"releaseTag":    pack.ReleaseTag,
+				"buildSha":      pack.BuildSHA,
+				"contentSha256": pack.ContentSHA256,
+				"error":         errMsg,
+			})
+		} else if valid {
+			fmt.Fprintf(stdout, "SIGNOFF VALID: id=%s tag=%s sha=%s contentSha256=%s\n", pack.SignOffID, pack.ReleaseTag, pack.BuildSHA, pack.ContentSHA256)
+		} else {
+			fmt.Fprintf(stderr, "SIGNOFF INVALID: %v\n", vErr)
+		}
+		if !valid {
+			return ExitTestFail
+		}
+		return ExitOK
+	}
+
+	if strings.TrimSpace(*serverURL) == "" || strings.TrimSpace(*releaseTag) == "" || strings.TrimSpace(*buildSHA) == "" {
+		fmt.Fprintln(stderr, "Usage: assay cloud signoff --server <url> --token <token> --release-tag <tag> --build-sha <sha> [--out <json>] [--pdf <pdf>] | --verify <file.json>")
+		return ExitConfigOrInfra
+	}
+
+	client := deps.CloudHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	reqBody, _ := json.Marshal(cloud.ReleaseSignOffRequest{
+		ReleaseTag: strings.TrimSpace(*releaseTag),
+		BuildSHA:   strings.TrimSpace(*buildSHA),
+		SuiteID:    strings.TrimSpace(*suiteID),
+	})
+	base := strings.TrimRight(strings.TrimSpace(*serverURL), "/")
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, base+"/api/v1/release-signoff", bytes.NewReader(reqBody))
+	if err != nil {
+		fmt.Fprintf(stderr, "cloud signoff: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(*token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*token))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(stderr, "cloud signoff: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fmt.Fprintf(stderr, "cloud signoff: HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return ExitConfigOrInfra
+	}
+	var pack cloud.ReleaseSignOffPack
+	if err := json.Unmarshal(raw, &pack); err != nil {
+		fmt.Fprintf(stderr, "cloud signoff: parse response: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	if strings.TrimSpace(*outJSON) != "" {
+		if err := os.MkdirAll(filepath.Dir(*outJSON), 0o755); err != nil {
+			fmt.Fprintf(stderr, "cloud signoff: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		pretty, _ := json.MarshalIndent(pack, "", "  ")
+		pretty = append(pretty, '\n')
+		if err := os.WriteFile(*outJSON, pretty, 0o600); err != nil {
+			fmt.Fprintf(stderr, "cloud signoff: write json: %v\n", err)
+			return ExitConfigOrInfra
+		}
+	}
+	if strings.TrimSpace(*outPDF) != "" {
+		if err := os.MkdirAll(filepath.Dir(*outPDF), 0o755); err != nil {
+			fmt.Fprintf(stderr, "cloud signoff: %v\n", err)
+			return ExitConfigOrInfra
+		}
+		pdfBytes := cloud.RenderReleaseSignOffPDF(pack)
+		if err := os.WriteFile(*outPDF, pdfBytes, 0o600); err != nil {
+			fmt.Fprintf(stderr, "cloud signoff: write pdf: %v\n", err)
+			return ExitConfigOrInfra
+		}
+	}
+	if *jsonOut {
+		return writeJSON(stdout, pack)
+	}
+	fmt.Fprintf(stdout, "SIGNOFF EXPORTED: id=%s tag=%s sha=%s coverage=%.1f%% contentSha256=%s\n",
+		pack.SignOffID, pack.ReleaseTag, pack.BuildSHA, pack.ACSummary.CoveragePct, pack.ContentSHA256)
 	return ExitOK
 }
 

@@ -1,6 +1,7 @@
 import type {
   ApprovalItem,
   ApproverRole,
+  AuditVerificationReport,
   BugFilingRequest,
   BugFilingResult,
   CoverageResponse,
@@ -10,6 +11,7 @@ import type {
   GenerateResponse,
   HealPRResult,
   OrgAIUsageSummary,
+  ReleaseSignOffPack,
   RunRecord,
   Step,
   TrendAnalyticsReport,
@@ -215,4 +217,46 @@ export async function updateOrgAIBudget(params: {
     method: 'PUT',
     body: JSON.stringify(params),
   });
+}
+
+export async function escalateApproval(
+  approvalId: string,
+  reason?: string,
+): Promise<{ escalated: boolean }> {
+  return apiFetch(`/api/v1/approvals/${encodeURIComponent(approvalId)}/escalate`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: reason ?? 'Requested QA Lead review via Studio' }),
+  });
+}
+
+export async function fetchAuditVerify(): Promise<AuditVerificationReport> {
+  return apiFetch('/api/v1/audit/verify');
+}
+
+export async function exportReleaseSignOff(params: {
+  releaseTag: string;
+  buildSha: string;
+  suiteId?: string;
+}): Promise<ReleaseSignOffPack> {
+  return apiFetch('/api/v1/release-signoff', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
+export async function exportReleaseSignOffPDF(params: {
+  releaseTag: string;
+  buildSha: string;
+  suiteId?: string;
+}): Promise<Blob> {
+  const res = await fetch('/api/v1/release-signoff?format=pdf', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    throw new APIError(res.status, 'ASY-STUDIO-ERR', await res.text());
+  }
+  return res.blob();
 }

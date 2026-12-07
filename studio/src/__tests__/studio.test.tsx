@@ -1432,3 +1432,153 @@ describe('TeamDashboardView (BRD §5, PRD §9)', () => {
     view.unmount();
   });
 });
+
+describe('Sprint 5B Governance — SCR-04 Lead Escalation & SCR-05 Release Sign-Off', () => {
+  it('supports Escalate to QA Lead on EXPECTATION_CHANGE and blocks mutations on Viewer seats with 0 axe violations', async () => {
+    const onEscalate = vi.fn(async () => undefined);
+    const expectationItem: ApprovalItem = {
+      id: 'run_99:tst_tax',
+      runId: 'run_99',
+      testId: 'tst_tax',
+      draft: {
+        schemaVersion: 'assay.heal.draft.v1',
+        runId: 'run_99',
+        testId: 'tst_tax',
+        specFile: 'tests/tax.assay.json',
+        status: 'DRAFT',
+        risk: {
+          effectivePatchType: 'EXPECTATION_CHANGE',
+          requiresLeadApproval: true,
+          requiredRole: 'lead',
+          overrodeModelClaim: false,
+          reason: 'Modifies assertion expected total',
+        },
+        proposal: {
+          patchType: 'EXPECTATION_CHANGE',
+          requiresLeadApproval: true,
+          stepId: 'step_1',
+          jsonPatchOps: [{ op: 'replace', path: '/steps/0/assertions/0/expected', value: '$54.00' }],
+          rationale: 'Updated expected price',
+          citedRef: '@e2',
+        },
+        unifiedDiff: '- "expected": "$49.00"\n+ "expected": "$54.00"',
+        costUsd: 0,
+        updatedAt: '2026-12-07T20:00:00Z',
+      },
+    };
+
+    const authorModal = render(
+      <HealDiffModal
+        item={expectationItem}
+        busy={false}
+        seatRole="author"
+        onClose={() => undefined}
+        onEscalate={onEscalate}
+        onDecide={async () => undefined}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Escalate to QA Lead' }));
+    await waitFor(() => {
+      expect(onEscalate).toHaveBeenCalledWith('run_99:tst_tax', expect.stringContaining('Escalated'));
+    });
+    expect((await runAxeAudit(authorModal.container)).violations).toEqual([]);
+    authorModal.unmount();
+
+    const viewerModal = render(
+      <HealDiffModal
+        item={expectationItem}
+        busy={false}
+        seatRole="viewer"
+        onClose={() => undefined}
+        onEscalate={onEscalate}
+        onDecide={async () => undefined}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Approve & Run Dry-Run Commit' })).not.toBeInTheDocument();
+    expect(screen.getByText(/Viewer seats are strictly read-only/)).toBeInTheDocument();
+    expect((await runAxeAudit(viewerModal.container)).violations).toEqual([]);
+    viewerModal.unmount();
+  });
+
+  it('exports signed JSON and PDF Release Sign-Off packs on SCR-05 with audit chain proof', async () => {
+    const onExportSignOff = vi.fn(async () => ({
+      schemaVersion: 'assay.release.signoff.v1',
+      signOffId: 'signoff_abc123',
+      tenantId: 'acme',
+      releaseTag: 'v0.1.0-rc1',
+      buildSha: 'sha98765',
+      generatedAtUtc: '2026-12-07T20:00:00Z',
+      signedByActor: 'qa.lead',
+      signedByRole: 'lead',
+      acSummary: {
+        totalAcs: 1,
+        coveredPassing: 1,
+        coveredFailing: 0,
+        quarantined: 0,
+        partial: 0,
+        uncovered: 0,
+        coveragePct: 100,
+      },
+      auditProof: {
+        chainValid: true,
+        totalAuditEvents: 12,
+        headSeq: 12,
+        headHash: 'abc123',
+      },
+      contentSha256: 'deadbeef001122334455',
+      signature: {
+        algorithm: 'Ed25519',
+        keyId: 'k1',
+        publicKeyB64: 'pk',
+        signatureB64: 'sig',
+      },
+    }));
+
+    const view = render(
+      <CoverageDashboardView
+        seatRole="lead"
+        auditStatus={{ valid: true, checkedCount: 12, headSeq: 12, headHash: 'abc123' }}
+        initialData={{
+          generatedAtUtc: '2026-12-07T20:00:00Z',
+          env: 'staging',
+          pendingApprovals: 0,
+          mapperSource: 'deterministic',
+          costUsd: 0,
+          summary: {
+            totalAcs: 1,
+            coveredPassing: 1,
+            coveredFailing: 0,
+            coveredFlakyQuarantined: 0,
+            partial: 0,
+            uncovered: 0,
+            coveragePct: 100,
+            linkedPct: 100,
+            meanFlakeScore: 0,
+            quarantinedTests: 0,
+          },
+          entries: [],
+        }}
+        onExportSignOff={onExportSignOff}
+        onDraftAC={() => undefined}
+        onOpenSpec={() => undefined}
+        onOpenApprovals={() => undefined}
+      />,
+    );
+
+    expect(screen.getByText(/VERIFIED \(12 events\)/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Release Tag'), { target: { value: 'v0.1.0-rc1' } });
+    fireEvent.change(screen.getByLabelText('Build Commit SHA'), { target: { value: 'sha98765' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Export Signed JSON' }));
+    await waitFor(() => {
+      expect(onExportSignOff).toHaveBeenCalledWith('v0.1.0-rc1', 'sha98765', 'json');
+    });
+    expect(await screen.findByText(/Signed JSON Release Pack signoff_abc123/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Export Signed PDF' }));
+    await waitFor(() => {
+      expect(onExportSignOff).toHaveBeenCalledWith('v0.1.0-rc1', 'sha98765', 'pdf');
+    });
+    expect((await runAxeAudit(view.container)).violations).toEqual([]);
+    view.unmount();
+  });
+});

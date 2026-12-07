@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/assay-qa/assay/internal/cloud"
 )
 
 const (
@@ -30,22 +32,46 @@ type wsTicket struct {
 	expiresAt time.Time
 }
 
+type sessionEntry struct {
+	expiresAt time.Time
+	identity  cloud.TenantIdentity
+}
+
 type authStore struct {
-	mu          sync.Mutex
-	launchToken string
-	sessions    map[string]time.Time
-	tickets     map[string]wsTicket
+	mu              sync.Mutex
+	launchToken     string
+	defaultIdentity cloud.TenantIdentity
+	sessions        map[string]sessionEntry
+	tickets         map[string]wsTicket
 }
 
 func newAuthStore() (*authStore, error) {
+	return newAuthStoreWithDefaults(cloud.RoleAdmin, "local")
+}
+
+func newAuthStoreWithDefaults(defaultRole, tenantID string) (*authStore, error) {
 	tok, err := generateToken256()
 	if err != nil {
 		return nil, err
 	}
+	normRole, ok := cloud.NormalizeRole(defaultRole)
+	if !ok {
+		normRole = cloud.RoleAdmin
+	}
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		tid = "local"
+	}
 	return &authStore{
 		launchToken: tok,
-		sessions:    make(map[string]time.Time),
-		tickets:     make(map[string]wsTicket),
+		defaultIdentity: cloud.TenantIdentity{
+			TenantID:   tid,
+			Role:       normRole,
+			Actor:      "local-studio",
+			AuthSource: "studio_session",
+		},
+		sessions: make(map[string]sessionEntry),
+		tickets:  make(map[string]wsTicket),
 	}, nil
 }
 
@@ -69,31 +95,60 @@ func (a *authStore) VerifyLaunchToken(candidate string) bool {
 }
 
 func (a *authStore) CreateSession() (string, error) {
+	return a.CreateSessionWithIdentity(a.defaultIdentity)
+}
+
+func (a *authStore) CreateSessionWithIdentity(ident cloud.TenantIdentity) (string, error) {
 	sid, err := generateToken256()
 	if err != nil {
 		return "", err
 	}
+	if strings.TrimSpace(ident.TenantID) == "" {
+		ident.TenantID = a.defaultIdentity.TenantID
+	}
+	if _, ok := cloud.NormalizeRole(ident.Role); !ok {
+		ident.Role = cloud.RoleViewer
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.pruneLocked(time.Now())
-	a.sessions[sid] = time.Now().Add(sessionTTL)
+	a.sessions[sid] = sessionEntry{
+		expiresAt: time.Now().Add(sessionTTL),
+		identity:  ident,
+	}
 	return sid, nil
 }
 
 func (a *authStore) ValidateSession(r *http.Request) (string, bool) {
+	sid, _, ok := a.ValidateSessionIdentity(r)
+	return sid, ok
+}
+
+func (a *authStore) ValidateSessionIdentity(r *http.Request) (string, cloud.TenantIdentity, bool) {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || strings.TrimSpace(c.Value) == "" {
-		return "", false
+		return "", cloud.TenantIdentity{}, false
 	}
 	sid := strings.TrimSpace(c.Value)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	exp, ok := a.sessions[sid]
-	if !ok || time.Now().After(exp) {
+	ent, ok := a.sessions[sid]
+	if !ok || time.Now().After(ent.expiresAt) {
 		delete(a.sessions, sid)
-		return "", false
+		return "", cloud.TenantIdentity{}, false
 	}
-	return sid, true
+	return sid, ent.identity, true
+}
+
+func (a *authStore) SessionIdentity(sid string) (cloud.TenantIdentity, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ent, ok := a.sessions[strings.TrimSpace(sid)]
+	if !ok || time.Now().After(ent.expiresAt) {
+		delete(a.sessions, sid)
+		return cloud.TenantIdentity{}, false
+	}
+	return ent.identity, true
 }
 
 func (a *authStore) IssueWSTicket(sessionID string) (string, error) {
@@ -132,8 +187,8 @@ func (a *authStore) ConsumeWSTicket(ticket, sessionID string) bool {
 }
 
 func (a *authStore) pruneLocked(now time.Time) {
-	for k, exp := range a.sessions {
-		if now.After(exp) {
+	for k, ent := range a.sessions {
+		if now.After(ent.expiresAt) {
 			delete(a.sessions, k)
 		}
 	}

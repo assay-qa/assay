@@ -20,10 +20,12 @@ const (
 	PatchExpectationChange PatchType = "EXPECTATION_CHANGE"
 )
 
-// ApproverAnalyst and ApproverLead represent the two human approval tiers (ADR-007).
+// ApproverAnalyst, ApproverAuthor, ApproverLead, and ApproverAdmin represent the RBAC approval roles (ADR-007, SRS-026).
 const (
 	ApproverAnalyst = "analyst"
+	ApproverAuthor  = "author"
 	ApproverLead    = "lead"
+	ApproverAdmin   = "admin"
 )
 
 const (
@@ -230,24 +232,25 @@ func ClassifyPatchRisk(ops []JSONPatchOp, claimed PatchType, origSpec, patchedSp
 	}
 }
 
-// EvaluateApproval enforces the ADR-007 two-tier human approval gate (Analyst vs Lead).
+// EvaluateApproval enforces the ADR-007 two-tier human approval gate (Author/Analyst vs Lead/Admin).
 func EvaluateApproval(approverRole string, risk RiskAssessment, auditReason string) ApprovalDecision {
 	role := strings.ToLower(strings.TrimSpace(approverRole))
-	if role != ApproverAnalyst && role != ApproverLead {
+	if role != ApproverAnalyst && role != ApproverAuthor && role != ApproverLead && role != ApproverAdmin {
 		return ApprovalDecision{
 			Approved:   false,
 			HTTPStatus: 403,
 			ErrorCode:  ErrCodeInvalidRole,
-			Reason:     fmt.Sprintf("invalid approver role %q (expected %q or %q)", approverRole, ApproverAnalyst, ApproverLead),
+			Reason:     fmt.Sprintf("invalid approver role %q (expected %q, %q, %q, or %q)", approverRole, ApproverAnalyst, ApproverAuthor, ApproverLead, ApproverAdmin),
 		}
 	}
 
-	if risk.RequiresLeadApproval && role != ApproverLead {
+	isLeadOrAdmin := role == ApproverLead || role == ApproverAdmin
+	if risk.RequiresLeadApproval && !isLeadOrAdmin {
 		return ApprovalDecision{
 			Approved:   false,
 			HTTPStatus: 403,
 			ErrorCode:  ErrCodeLeadRequired,
-			Reason:     "EXPECTATION_CHANGE requires QA Lead approval; QA Analyst rejected (ASY-AUTH-LEAD_REQ)",
+			Reason:     "EXPECTATION_CHANGE requires QA Lead approval; non-Lead rejected (ASY-AUTH-LEAD_REQ)",
 		}
 	}
 

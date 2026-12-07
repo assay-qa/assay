@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
-import { APIError, fetchCoverage } from '../lib/api';
+import { APIError, exportReleaseSignOff, exportReleaseSignOffPDF, fetchCoverage } from '../lib/api';
 import { formatErrorWithGuidance } from '../lib/errorCatalog';
-import type { CoverageEntry, CoverageResponse, CoverageStatus } from '../types/assay';
+import type {
+  AuditVerificationReport,
+  CoverageEntry,
+  CoverageResponse,
+  CoverageStatus,
+  ReleaseSignOffPack,
+  SeatRole,
+} from '../types/assay';
 
 type FilterMode =
   | 'ALL'
@@ -14,6 +21,13 @@ type FilterMode =
 interface CoverageDashboardViewProps {
   initialData?: CoverageResponse | null;
   pendingApprovalsCount?: number;
+  seatRole?: SeatRole;
+  auditStatus?: AuditVerificationReport | null;
+  onExportSignOff?: (
+    releaseTag: string,
+    buildSha: string,
+    format: 'json' | 'pdf',
+  ) => Promise<ReleaseSignOffPack | void>;
   onDraftAC: (entry: CoverageEntry) => void;
   onOpenSpec: (specPath: string) => void;
   onOpenApprovals: () => void;
@@ -37,6 +51,9 @@ function badgeClass(status: CoverageStatus): string {
 export function CoverageDashboardView({
   initialData = null,
   pendingApprovalsCount = 0,
+  seatRole,
+  auditStatus = null,
+  onExportSignOff,
   onDraftAC,
   onOpenSpec,
   onOpenApprovals,
@@ -46,6 +63,11 @@ export function CoverageDashboardView({
   const [filter, setFilter] = useState<FilterMode>('ALL');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [releaseTag, setReleaseTag] = useState('v0.1.0');
+  const [buildSha, setBuildSha] = useState('main');
+  const [signOffBusy, setSignOffBusy] = useState(false);
+  const [signOffResult, setSignOffResult] = useState<string | null>(null);
+  const canExportSignOff = seatRole !== 'viewer';
 
   const loadCoverage = async (fileOverride?: string) => {
     setLoading(true);
@@ -301,6 +323,114 @@ export function CoverageDashboardView({
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className="pane" aria-label="Release Sign-Off Export">
+        <div className="pane-header">
+          <div>
+            <h2 className="pane-title">Release Sign-Off &amp; Immutable Audit Proof (PRD-023)</h2>
+            <div className="step-meta">
+              <span>
+                Audit Chain:{' '}
+                <strong>
+                  {auditStatus ? (auditStatus.valid ? `VERIFIED (${auditStatus.checkedCount} events)` : 'TAMPERED') : 'Ready'}
+                </strong>
+              </span>
+            </div>
+          </div>
+        </div>
+        <div className="pane-body">
+          {signOffResult && (
+            <div className="notice-bar success" role="status">
+              <span>{signOffResult}</span>
+            </div>
+          )}
+          {!canExportSignOff ? (
+            <p className="step-meta" style={{ margin: 0 }}>
+              Viewer seats cannot export cryptographic Release Sign-Off bundles (requires QA Lead or Admin).
+            </p>
+          ) : (
+            <div className="picker-grid">
+              <div>
+                <label htmlFor="signoff-release-tag" style={{ display: 'block', fontSize: 'var(--text-sm)', marginBottom: 4 }}>
+                  Release Tag
+                </label>
+                <input
+                  id="signoff-release-tag"
+                  className="input-compact mono"
+                  style={{ width: '100%' }}
+                  value={releaseTag}
+                  onChange={(e) => setReleaseTag(e.target.value)}
+                />
+              </div>
+              <div>
+                <label htmlFor="signoff-build-sha" style={{ display: 'block', fontSize: 'var(--text-sm)', marginBottom: 4 }}>
+                  Build Commit SHA
+                </label>
+                <input
+                  id="signoff-build-sha"
+                  className="input-compact mono"
+                  style={{ width: '100%' }}
+                  value={buildSha}
+                  onChange={(e) => setBuildSha(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={signOffBusy || !releaseTag.trim() || !buildSha.trim()}
+                  onClick={async () => {
+                    setSignOffBusy(true);
+                    setErrorMsg(null);
+                    try {
+                      if (onExportSignOff) {
+                        const res = await onExportSignOff(releaseTag.trim(), buildSha.trim(), 'json');
+                        setSignOffResult(
+                          res && 'signOffId' in res
+                            ? `Signed JSON Release Pack ${res.signOffId} (sha256=${res.contentSha256.slice(0, 12)}...)`
+                            : `Exported signed JSON Release Sign-Off for ${releaseTag.trim()}.`,
+                        );
+                      } else {
+                        const pack = await exportReleaseSignOff({ releaseTag: releaseTag.trim(), buildSha: buildSha.trim() });
+                        setSignOffResult(`Signed JSON Release Pack ${pack.signOffId} (sha256=${pack.contentSha256.slice(0, 12)}...)`);
+                      }
+                    } catch (err) {
+                      setErrorMsg(err instanceof Error ? formatErrorWithGuidance(err.message) : 'Release Sign-Off JSON export failed');
+                    } finally {
+                      setSignOffBusy(false);
+                    }
+                  }}
+                >
+                  Export Signed JSON
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={signOffBusy || !releaseTag.trim() || !buildSha.trim()}
+                  onClick={async () => {
+                    setSignOffBusy(true);
+                    setErrorMsg(null);
+                    try {
+                      if (onExportSignOff) {
+                        await onExportSignOff(releaseTag.trim(), buildSha.trim(), 'pdf');
+                      } else {
+                        await exportReleaseSignOffPDF({ releaseTag: releaseTag.trim(), buildSha: buildSha.trim() });
+                      }
+                      setSignOffResult(`Exported cryptographically signed PDF Release Sign-Off for ${releaseTag.trim()}.`);
+                    } catch (err) {
+                      setErrorMsg(err instanceof Error ? formatErrorWithGuidance(err.message) : 'Release Sign-Off PDF export failed');
+                    } finally {
+                      setSignOffBusy(false);
+                    }
+                  }}
+                >
+                  Export Signed PDF
+                </button>
+              </div>
             </div>
           )}
         </div>

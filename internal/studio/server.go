@@ -3,6 +3,7 @@ package studio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	iofs "io/fs"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/assay-qa/assay/internal/cloud"
 	"github.com/assay-qa/assay/internal/evidence"
 	"github.com/assay-qa/assay/internal/explore"
 	"github.com/assay-qa/assay/internal/generate"
@@ -59,9 +61,18 @@ type Config struct {
 	TrackerConfig          *integrations.TrackerConfig
 	FigmaConfig            *integrations.FigmaConfig
 	GitHubPRConfig         *integrations.GitHubPRConfig
-	FlakeStorePath         string
-	DefaultACFile          string
-	StaticFS               iofs.FS
+	FlakeStorePath     string
+	DefaultACFile      string
+	StaticFS           iofs.FS
+	DefaultSessionRole string
+	DefaultTenantID    string
+	IdentityManager    *cloud.IdentityManager
+	AuditLogger        *cloud.AuditLogger
+	AuditSink          cloud.AuditSink
+	StrictCompliance   bool
+	EscalationQueue    *cloud.LeadEscalationQueue
+	EscalationWebhooks cloud.EscalationWebhookConfig
+	SignOffService     *cloud.SignOffService
 }
 
 // RunRecord stores execution results, manifest metadata, and optional triage results for `/api/v1/runs`.
@@ -93,6 +104,9 @@ type Server struct {
 	auth        *authStore
 	tap         *SnapshotTap
 	acksRelayed atomic.Int64
+	audit       *cloud.AuditLogger
+	escalation  *cloud.LeadEscalationQueue
+	signOff     *cloud.SignOffService
 
 	mu       sync.RWMutex
 	ln       net.Listener
@@ -121,17 +135,45 @@ func NewServer(cfg Config) (*Server, error) {
 		cfg.EnvName = "local"
 	}
 
-	auth, err := newAuthStore()
+	auth, err := newAuthStoreWithDefaults(cfg.DefaultSessionRole, cfg.DefaultTenantID)
 	if err != nil {
 		return nil, fmt.Errorf("init studio auth store: %w", err)
 	}
+	audit := cfg.AuditLogger
+	if audit == nil {
+		audit, err = cloud.NewAuditLogger(cfg.AuditSink, cfg.StrictCompliance, nil)
+		if err != nil {
+			return nil, fmt.Errorf("init studio audit logger: %w", err)
+		}
+	}
+	escalation := cfg.EscalationQueue
+	if escalation == nil {
+		webhooks := cfg.EscalationWebhooks
+		if webhooks.EnvName == "" {
+			webhooks.EnvName = cfg.EnvName
+		}
+		if webhooks.HTTPClient == nil {
+			webhooks.HTTPClient = cfg.IntegrationsHTTPClient
+		}
+		escalation = cloud.NewLeadEscalationQueue(webhooks, nil)
+	}
+	signOff := cfg.SignOffService
+	if signOff == nil {
+		signOff, err = cloud.NewSignOffService("", nil, nil)
+		if err != nil {
+			return nil, fmt.Errorf("init studio signoff service: %w", err)
+		}
+	}
 
 	s := &Server{
-		cfg:      cfg,
-		auth:     auth,
-		tap:      NewSnapshotTap(cfg.SnapshotProvider),
-		runs:     make(map[string]*RunRecord),
-		approval: make(map[string]*ApprovalItem),
+		cfg:        cfg,
+		auth:       auth,
+		tap:        NewSnapshotTap(cfg.SnapshotProvider),
+		audit:      audit,
+		escalation: escalation,
+		signOff:    signOff,
+		runs:       make(map[string]*RunRecord),
+		approval:   make(map[string]*ApprovalItem),
 	}
 	return s, nil
 }
@@ -279,11 +321,12 @@ func (s *Server) Handler() http.Handler {
 			return
 
 		case strings.HasPrefix(r.URL.Path, "/api/"):
-			if _, ok := s.auth.ValidateSession(r); !ok {
-				writeJSONError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "valid Studio session cookie required")
+			ident, err := s.authenticateStudioAPI(r)
+			if err != nil {
+				writeJSONError(w, err.HTTPStatus, err.Code, err.Message)
 				return
 			}
-			s.routeAuthenticatedAPI(w, r)
+			s.routeAuthenticatedAPI(w, r, ident)
 			return
 
 		default:
@@ -293,14 +336,111 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+func (s *Server) authenticateStudioAPI(r *http.Request) (cloud.TenantIdentity, *cloud.CloudError) {
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(authHdr, "Bearer ") {
+		tok := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+		if s.cfg.IdentityManager != nil && tok != "" {
+			ident, err := s.cfg.IdentityManager.VerifySessionToken(tok, time.Now().UTC())
+			if err != nil {
+				var ce *cloud.CloudError
+				if errors.As(err, &ce) {
+					return cloud.TenantIdentity{}, ce
+				}
+				return cloud.TenantIdentity{}, &cloud.CloudError{Code: ErrCodeUnauthorized, HTTPStatus: http.StatusUnauthorized, Message: err.Error()}
+			}
+			return ident, nil
+		}
+		return cloud.TenantIdentity{}, &cloud.CloudError{Code: ErrCodeUnauthorized, HTTPStatus: http.StatusUnauthorized, Message: "Bearer token rejected"}
+	}
+	_, ident, ok := s.auth.ValidateSessionIdentity(r)
+	if !ok {
+		return cloud.TenantIdentity{}, &cloud.CloudError{
+			Code:       ErrCodeUnauthorized,
+			HTTPStatus: http.StatusUnauthorized,
+			Message:    "valid Studio session cookie required",
+		}
+	}
+	// If SCIM-backed IdentityManager is configured, verify live directory status on every call.
+	if s.cfg.IdentityManager != nil && ident.UserID != "" {
+		if u, found := s.cfg.IdentityManager.SCIM().ResolveSubject(ident.TenantID, ident.UserID); found {
+			if !u.Active {
+				return cloud.TenantIdentity{}, &cloud.CloudError{
+					Code:       cloud.ErrCodeRoleDenied,
+					HTTPStatus: http.StatusForbidden,
+					Message:    "Studio user deprovisioned via SCIM",
+				}
+			}
+			if u.Role != "" {
+				ident.Role = u.Role
+			}
+		}
+	}
+	return ident, nil
+}
+
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Token string `json:"token"`
+		Token        string `json:"token"`
+		JWT          string `json:"jwt,omitempty"`
+		SAMLResponse string `json:"samlResponse,omitempty"`
+		OIDCIDToken  string `json:"oidcIdToken,omitempty"`
+		TenantID     string `json:"tenantId,omitempty"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, ErrCodeUnauthorized, "invalid JSON request body")
 		return
 	}
+	if s.cfg.IdentityManager != nil {
+		tid := strings.TrimSpace(body.TenantID)
+		if tid == "" {
+			tid = s.cfg.DefaultTenantID
+		}
+		switch {
+		case strings.TrimSpace(body.SAMLResponse) != "":
+			res, err := s.cfg.IdentityManager.VerifySAMLResponse(tid, body.SAMLResponse, time.Now().UTC())
+			if err != nil {
+				writeJSONError(w, http.StatusUnauthorized, cloud.ErrCodeSSOInvalid, err.Error())
+				return
+			}
+			sid, sErr := s.auth.CreateSessionWithIdentity(res.Identity)
+			if sErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, ErrCodeUnauthorized, "create session failed")
+				return
+			}
+			setSessionCookie(w, sid)
+			writeJSONResponse(w, http.StatusOK, map[string]any{"authenticated": true, "role": res.Identity.Role, "actor": res.Identity.Actor})
+			return
+		case strings.TrimSpace(body.OIDCIDToken) != "":
+			res, err := s.cfg.IdentityManager.VerifyOIDCIDToken(tid, body.OIDCIDToken, time.Now().UTC())
+			if err != nil {
+				writeJSONError(w, http.StatusUnauthorized, cloud.ErrCodeSSOInvalid, err.Error())
+				return
+			}
+			sid, sErr := s.auth.CreateSessionWithIdentity(res.Identity)
+			if sErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, ErrCodeUnauthorized, "create session failed")
+				return
+			}
+			setSessionCookie(w, sid)
+			writeJSONResponse(w, http.StatusOK, map[string]any{"authenticated": true, "role": res.Identity.Role, "actor": res.Identity.Actor})
+			return
+		case strings.TrimSpace(body.JWT) != "":
+			ident, err := s.cfg.IdentityManager.VerifySessionToken(body.JWT, time.Now().UTC())
+			if err != nil {
+				writeJSONError(w, http.StatusUnauthorized, ErrCodeUnauthorized, err.Error())
+				return
+			}
+			sid, sErr := s.auth.CreateSessionWithIdentity(ident)
+			if sErr != nil {
+				writeJSONError(w, http.StatusInternalServerError, ErrCodeUnauthorized, "create session failed")
+				return
+			}
+			setSessionCookie(w, sid)
+			writeJSONResponse(w, http.StatusOK, map[string]any{"authenticated": true, "role": ident.Role, "actor": ident.Actor})
+			return
+		}
+	}
+
 	if !s.auth.VerifyLaunchToken(strings.TrimSpace(body.Token)) {
 		writeJSONError(w, http.StatusUnauthorized, ErrCodeUnauthorized, "invalid launch token")
 		return
@@ -311,7 +451,7 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setSessionCookie(w, sid)
-	writeJSONResponse(w, http.StatusOK, map[string]any{"authenticated": true})
+	writeJSONResponse(w, http.StatusOK, map[string]any{"authenticated": true, "role": s.auth.defaultIdentity.Role})
 }
 
 func (s *Server) handleIssueWSTicket(w http.ResponseWriter, r *http.Request) {

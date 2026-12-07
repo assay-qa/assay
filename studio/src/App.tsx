@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   APIError,
   decideApproval,
+  escalateApproval,
   fetchHealth,
   getRecorderSteps,
   listApprovals,
@@ -589,6 +590,10 @@ export function App({ wsFactory }: AppProps = {}) {
           busy={modalBusy}
           errorMessage={modalError}
           onClose={() => setActiveApproval(null)}
+          onEscalate={async (approvalId, reason) => {
+            await escalateApproval(approvalId, reason);
+            setNotice({ kind: 'success', text: `Escalated ${approvalId} to QA Lead approval queue.` });
+          }}
           onDecide={handleDecideApproval}
         />
       )}

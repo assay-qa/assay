@@ -30,9 +30,16 @@ const (
 	ErrCodeForbidden         = "ASY-CLOUD-FORBIDDEN"
 	ErrCodeNotFound          = "ASY-CLOUD-NOT_FOUND"
 	ErrCodeBadRequest        = "ASY-CLOUD-BAD_REQ"
+	ErrCodeCertExpired       = "ASY-AUTH-CERT_EXPIRED"
+	ErrCodeSSOInvalid        = "ASY-AUTH-SSO_INVALID"
+	ErrCodeAssertionExpired  = "ASY-AUTH-ASSERTION_EXPIRED"
+	ErrCodeRoleDenied        = "ASY-AUTH-ROLE_DENIED"
+	ErrCodeScopeDenied       = "ASY-AUTH-SCOPE_DENIED"
+	ErrCodeAuditUnavailable  = "ASY-AUD-001"
 
 	RoleViewer  = "viewer"
-	RoleAnalyst = "analyst"
+	RoleAuthor  = "author"
+	RoleAnalyst = "analyst" // Legacy alias normalized to RoleAuthor for 4-role RBAC compatibility.
 	RoleLead    = "lead"
 	RoleAdmin   = "admin"
 )
@@ -48,21 +55,28 @@ func (e *CloudError) Error() string {
 	return fmt.Sprintf("%s: %s", e.Code, e.Message)
 }
 
-// TenantIdentity identifies an authenticated tenant caller resolved from Bearer token credentials.
+// TenantIdentity identifies an authenticated tenant caller resolved from Bearer token, SSO session, or SCIM credentials.
 type TenantIdentity struct {
-	TenantID string `json:"tenantId"`
-	Role     string `json:"role,omitempty"`
-	Actor    string `json:"actor,omitempty"`
+	TenantID   string   `json:"tenantId"`
+	Role       string   `json:"role,omitempty"`
+	Actor      string   `json:"actor,omitempty"`
+	UserID     string   `json:"userId,omitempty"`
+	Email      string   `json:"email,omitempty"`
+	AuthSource string   `json:"authSource,omitempty"` // "static_token" | "saml" | "oidc" | "cli_token"
+	Groups     []string `json:"groups,omitempty"`
+	Scopes     []string `json:"scopes,omitempty"`
 }
 
 // IsViewerOnly reports whether ident is an unlimited free read-only Viewer/PM seat.
 func (id TenantIdentity) IsViewerOnly() bool {
-	return id.Role == "" || id.Role == RoleViewer || id.Role == "pm"
+	norm, ok := NormalizeRole(id.Role)
+	return !ok || norm == RoleViewer
 }
 
-// CanAdmin reports whether ident holds Lead/Admin mutation privileges.
+// CanAdmin reports whether ident holds Lead or Admin privileges.
 func (id TenantIdentity) CanAdmin() bool {
-	return id.Role == RoleAdmin || id.Role == RoleLead
+	norm, ok := NormalizeRole(id.Role)
+	return ok && (norm == RoleAdmin || norm == RoleLead)
 }
 
 // SuiteRecord maps to the SRS §5 SUITE entity partitioned by TenantID.

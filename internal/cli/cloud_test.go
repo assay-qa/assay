@@ -144,4 +144,51 @@ func TestCLICloudMigrateAndUploadEvidenceRedactionGate(t *testing.T) {
 	if codeWrk != ExitOK || !strings.Contains(wrkOut.String(), `"workers"`) {
 		t.Fatalf("cloud workers failed code=%d stdout=%s stderr=%s", codeWrk, wrkOut.String(), wrkErr.String())
 	}
+
+	// 5. `assay cloud audit-verify` verifies Control Plane audit chain & local JSONL chain (and rejects tampering).
+	var verOut, verErr bytes.Buffer
+	codeVer := ExecuteWithDeps([]string{
+		"cloud", "audit-verify",
+		"--server", "http://cloud.assay.local",
+		"--token", "tok-ci",
+		"--json",
+	}, &verOut, &verErr, deps)
+	var verRep cloud.AuditVerificationReport
+	if err := json.Unmarshal(verOut.Bytes(), &verRep); codeVer != ExitOK || err != nil || !verRep.Valid {
+		t.Fatalf("cloud audit-verify server failed code=%d err=%v stdout=%s stderr=%s", codeVer, err, verOut.String(), verErr.String())
+	}
+
+	// 6. `assay cloud signoff` exports signed JSON + PDF & `--verify` detects tampering.
+	tmpSignDir := t.TempDir()
+	signJSON := filepath.Join(tmpSignDir, "signoff.json")
+	signPDF := filepath.Join(tmpSignDir, "signoff.pdf")
+	var sgOut, sgErr bytes.Buffer
+	codeSg := ExecuteWithDeps([]string{
+		"cloud", "signoff",
+		"--server", "http://cloud.assay.local",
+		"--token", "tok-ci",
+		"--release-tag", "v0.1.0-rc2",
+		"--build-sha", "abc123def",
+		"--out", signJSON,
+		"--pdf", signPDF,
+	}, &sgOut, &sgErr, deps)
+	if codeSg != ExitOK {
+		t.Fatalf("cloud signoff failed code=%d stderr=%s", codeSg, sgErr.String())
+	}
+	pdfRaw, err := os.ReadFile(signPDF)
+	if err != nil || !strings.HasPrefix(string(pdfRaw), "%PDF-1.4") {
+		t.Fatalf("expected valid PDF signoff output, err=%v", err)
+	}
+
+	var vfOut, vfErr bytes.Buffer
+	if codeVf := ExecuteWithDeps([]string{"cloud", "signoff", "--verify", signJSON}, &vfOut, &vfErr, deps); codeVf != ExitOK {
+		t.Fatalf("cloud signoff --verify expected ExitOK, got %d: %s", codeVf, vfErr.String())
+	}
+
+	rawJSON, _ := os.ReadFile(signJSON)
+	_ = os.WriteFile(signJSON, []byte(strings.ReplaceAll(string(rawJSON), "abc123def", "tampered999")), 0o600)
+	var vfBadOut, vfBadErr bytes.Buffer
+	if codeBadVf := ExecuteWithDeps([]string{"cloud", "signoff", "--verify", signJSON}, &vfBadOut, &vfBadErr, deps); codeBadVf != ExitTestFail {
+		t.Fatalf("tampered signoff --verify expected ExitTestFail (1), got %d", codeBadVf)
+	}
 }

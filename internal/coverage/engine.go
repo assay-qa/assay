@@ -346,7 +346,10 @@ func loadFlakeRecords(storePath string, preloaded []triage.FlakeRecord) (map[str
 	byTest := make(map[string]triage.FlakeRecord)
 	if strings.TrimSpace(storePath) != "" {
 		if _, err := os.Stat(storePath); err == nil {
-			store := triage.NewFileFlakeStore(storePath, triage.DefaultFlakeWindow)
+			store, openErr := triage.OpenFlakeStore(storePath, triage.DefaultFlakeWindow)
+			if openErr != nil {
+				return byTest, nil, openErr
+			}
 			recs, listErr := store.ListRecords()
 			if listErr != nil {
 				return byTest, nil, listErr

@@ -26,7 +26,7 @@ func runInit(args []string, stdout, stderr io.Writer, _ Dependencies) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	driverFlag := fs.String("driver", "web", "Primary target driver (web|desktop|hybrid)")
-	ciFlag := fs.String("ci", "github", "CI workflow template to generate (github|gitlab|none)")
+	ciFlag := fs.String("ci", "github", "CI workflow template to generate (github|gitlab|jenkins|bitbucket|none)")
 	dirFlag := fs.String("dir", ".", "Target workspace directory to initialize")
 	force := fs.Bool("force", false, "Overwrite existing scaffolded files")
 	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
@@ -35,7 +35,7 @@ func runInit(args []string, stdout, stderr io.Writer, _ Dependencies) int {
 		return ExitConfigOrInfra
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "Usage: assay init [--driver web|desktop|hybrid] [--ci github|gitlab|none] [--dir <path>] [--force] [--json]")
+		fmt.Fprintln(stderr, "Usage: assay init [--driver web|desktop|hybrid] [--ci github|gitlab|jenkins|bitbucket|none] [--dir <path>] [--force] [--json]")
 		return ExitConfigOrInfra
 	}
 
@@ -87,6 +87,18 @@ func runInit(args []string, stdout, stderr io.Writer, _ Dependencies) int {
 		files = append(files, scaffoldFile{
 			relPath: ".gitlab-ci.yml",
 			content: []byte(gitlabWorkflowTemplate()),
+			perm:    0o644,
+		})
+	case "jenkins":
+		files = append(files, scaffoldFile{
+			relPath: "Jenkinsfile",
+			content: []byte(jenkinsWorkflowTemplate()),
+			perm:    0o644,
+		})
+	case "bitbucket":
+		files = append(files, scaffoldFile{
+			relPath: "bitbucket-pipelines.yml",
+			content: []byte(bitbucketWorkflowTemplate()),
 			perm:    0o644,
 		})
 	}
@@ -147,10 +159,14 @@ func normalizeInitCI(raw string) (string, error) {
 		return "github", nil
 	case "gitlab":
 		return "gitlab", nil
+	case "jenkins":
+		return "jenkins", nil
+	case "bitbucket":
+		return "bitbucket", nil
 	case "none":
 		return "none", nil
 	default:
-		return "", fmt.Errorf("unsupported --ci %q (expected github, gitlab, or none)", raw)
+		return "", fmt.Errorf("unsupported --ci %q (expected github, gitlab, jenkins, bitbucket, or none)", raw)
 	}
 }
 
@@ -421,6 +437,130 @@ assay-e2e:
     paths:
       - reports/
       - .assay/evidence/
+`
+}
+
+func jenkinsWorkflowTemplate() string {
+	return `pipeline {
+  agent {
+    docker {
+      image 'ghcr.io/assay-qa/assay-runner:latest'
+      args '--ipc=host'
+    }
+  }
+
+  options {
+    timestamps()
+  }
+
+  stages {
+    stage('Validate Specs') {
+      steps {
+        sh 'assay validate assay.config.json tests/**/*.assay.json'
+      }
+    }
+
+    stage('Assay E2E') {
+      steps {
+        script {
+          def status = sh(
+            script: '''
+              assay run \
+                --parallel 4 \
+                --evidence-dir .assay/evidence \
+                --history-db .assay/history.db \
+                --triage \
+                --config assay.config.json \
+                --junit reports/junit.xml \
+                --sarif reports/assay.sarif \
+                --allow-quarantined-pass \
+                "tests/**/*.assay.json"
+            ''',
+            returnStatus: true
+          )
+          if (status == 3) {
+            echo 'Assay passed active tests; quarantined flaky tests failed (exit 3).'
+          } else if (status != 0) {
+            error("Assay E2E failed with exit code ${status}")
+          }
+        }
+      }
+    }
+  }
+
+  post {
+    always {
+      junit allowEmptyResults: true, testResults: 'reports/junit.xml'
+      archiveArtifacts artifacts: 'reports/**,.assay/evidence/**,.assay/history.db', allowEmptyArchive: true
+    }
+  }
+}
+`
+}
+
+func bitbucketWorkflowTemplate() string {
+	return `image: ghcr.io/assay-qa/assay-runner:latest
+
+pipelines:
+  default:
+    - step:
+        name: Assay E2E
+        script:
+          - assay validate assay.config.json tests/**/*.assay.json
+          - |
+            set +e
+            assay run \
+              --parallel 4 \
+              --evidence-dir .assay/evidence \
+              --history-db .assay/history.db \
+              --triage \
+              --config assay.config.json \
+              --junit reports/junit.xml \
+              --sarif reports/assay.sarif \
+              --allow-quarantined-pass \
+              "tests/**/*.assay.json"
+            code=$?
+            set -e
+            if [ "$code" -eq 3 ]; then
+              echo "Assay passed active tests; quarantined flaky tests failed (exit 3)."
+              exit 0
+            fi
+            exit "$code"
+        artifacts:
+          - reports/**
+          - .assay/evidence/**
+          - .assay/history.db
+
+  pull-requests:
+    '**':
+      - step:
+          name: Assay PR E2E
+          script:
+            - assay validate assay.config.json tests/**/*.assay.json
+            - |
+              set +e
+              assay run \
+                --parallel 4 \
+                --evidence-dir .assay/evidence \
+                --history-db .assay/history.db \
+                --triage \
+                --config assay.config.json \
+                --junit reports/junit.xml \
+                --sarif reports/assay.sarif \
+                --pr-summary reports/pr-summary.md \
+                --allow-quarantined-pass \
+                "tests/**/*.assay.json"
+              code=$?
+              set -e
+              if [ "$code" -eq 3 ]; then
+                echo "Assay passed active tests; quarantined flaky tests failed (exit 3)."
+                exit 0
+              fi
+              exit "$code"
+          artifacts:
+            - reports/**
+            - .assay/evidence/**
+            - .assay/history.db
 `
 }
 

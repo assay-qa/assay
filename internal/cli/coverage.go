@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -22,7 +23,7 @@ func runCoverage(args []string, stdout, stderr io.Writer, deps Dependencies) int
 	fs.SetOutput(stderr)
 	acFile := fs.String("ac-file", "", "Optional local JSON/Markdown/text Acceptance Criteria file path")
 	specDir := fs.String("dir", ".", "Workspace directory holding *.assay.json specs")
-	flakeStore := fs.String("flake-store", "", "Rolling FlakeRecord JSON store path (defaults to <dir>/.assay/flakes.json)")
+	flakeStore := fs.String("flake-store", "", "Rolling FlakeRecord JSON or SQLite store path (.json/.db; defaults to <dir>/.assay/history.db if present, else flakes.json)")
 	configPath := fs.String("config", "", "Optional assay.config.json path for ROLE-07 semantic gap mapping")
 	syncRemote := fs.Bool("sync", false, "Sync remote Jira/Linear acceptance criteria via env credentials")
 	pushRemote := fs.Bool("push", false, "Push computed AC coverage summary comments back to Jira/Linear tickets (non-fatal on outage)")
@@ -66,7 +67,12 @@ func runCoverage(args []string, stdout, stderr io.Writer, deps Dependencies) int
 
 	resolvedFlake := strings.TrimSpace(*flakeStore)
 	if resolvedFlake == "" {
-		resolvedFlake = filepath.Join(strings.TrimSpace(*specDir), ".assay", "flakes.json")
+		dbCand := filepath.Join(strings.TrimSpace(*specDir), ".assay", "history.db")
+		if _, err := os.Stat(dbCand); err == nil {
+			resolvedFlake = dbCand
+		} else {
+			resolvedFlake = filepath.Join(strings.TrimSpace(*specDir), ".assay", "flakes.json")
+		}
 	}
 
 	var acFiles []string

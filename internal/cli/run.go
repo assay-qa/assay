@@ -78,6 +78,7 @@ type RunReport struct {
 	TriageResults    map[string]triage.TriageOutcome   `json:"triageResults,omitempty"`
 	HealDrafts       map[string]heal.HealDraft         `json:"healDrafts,omitempty"`
 	SlackAlerts      *integrations.SlackDispatchResult `json:"slackAlerts,omitempty"`
+	TeamsAlerts      *integrations.TeamsDispatchResult `json:"teamsAlerts,omitempty"`
 	ValidationErrors []ValidateFileResult              `json:"validationErrors,omitempty"`
 }
 
@@ -103,12 +104,15 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	sarifPath := fs.String("sarif", "", "Write SARIF v2.1.0 JSON report to path")
 	prSummaryPath := fs.String("pr-summary", "", "Write GitHub-flavored Markdown PR comment summary to path")
 	acFilePath := fs.String("ac-file", "", "Optional local Acceptance Criteria file path for AC coverage reporting")
-	flakeStorePath := fs.String("flake-store", "", "Rolling FlakeRecord JSON store path (defaults to .assay/flakes.json when --allow-quarantined-pass is set)")
+	flakeStorePath := fs.String("flake-store", "", "Rolling FlakeRecord JSON or SQLite store path (defaults to .assay/flakes.json when --allow-quarantined-pass is set)")
+	historyDBPath := fs.String("history-db", "", "Local indexed SQLite run & flake history database path (e.g. .assay/history.db)")
 	allowQuarantinedPass := fs.Bool("allow-quarantined-pass", false, "Return exit code 3 when only quarantined tests fail")
 	triageOnFail := fs.Bool("triage", false, "Run ROLE-05 failure triage (with deterministic fallback) on failed specs")
 	healDraft := fs.Bool("heal-draft", false, "Generate approval-gated ROLE-06 self-heal draft (never auto-applies) on UI_DRIFT failures")
 	slackWebhook := fs.String("slack-webhook", "", "Optional Slack Incoming Webhook URL for deduplicated failure/quarantine/approval alerts")
 	slackDedupeStore := fs.String("slack-dedupe-store", "", "Slack alert deduplication cache path (defaults to .assay/slack-dedupe.json)")
+	teamsWebhook := fs.String("teams-webhook", "", "Optional MS Teams Incoming Webhook URL for deduplicated Adaptive Card alerts (also reads ASSAY_TEAMS_WEBHOOK)")
+	teamsDedupeStore := fs.String("teams-dedupe-store", "", "MS Teams alert deduplication cache path (defaults to .assay/teams-dedupe.json)")
 	configPath := fs.String("config", "", "Optional assay.config.json path for Model SPI routing")
 	browserTransport := fs.String("browser-transport", strings.TrimSpace(os.Getenv("ASSAY_BROWSER_TRANSPORT")), "Optional browser polling transport override (cli|mcp)")
 	desktopTransport := fs.String("desktop-transport", strings.TrimSpace(os.Getenv("ASSAY_DESKTOP_TRANSPORT")), "Optional desktop polling transport override (cli|ffi)")
@@ -446,12 +450,39 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	}
 
 	resolvedFlakePath := strings.TrimSpace(*flakeStorePath)
-	if resolvedFlakePath == "" && *allowQuarantinedPass {
+	resolvedHistoryDBPath := strings.TrimSpace(*historyDBPath)
+	if resolvedFlakePath == "" && resolvedHistoryDBPath == "" && *allowQuarantinedPass {
 		resolvedFlakePath = filepath.Join(".assay", "flakes.json")
 	}
-	var flakeStore *triage.FileFlakeStore
+	var flakeStore triage.FlakeStore
 	if resolvedFlakePath != "" {
-		flakeStore = triage.NewFileFlakeStore(resolvedFlakePath, triage.DefaultFlakeWindow)
+		opened, openErr := triage.OpenFlakeStore(resolvedFlakePath, triage.DefaultFlakeWindow)
+		if openErr != nil {
+			fmt.Fprintf(stderr, "run: open flake store %s: %v\n", resolvedFlakePath, openErr)
+			return ExitConfigOrInfra
+		}
+		flakeStore = opened
+	}
+	var historyStore *triage.SQLiteHistoryStore
+	if resolvedHistoryDBPath != "" {
+		hs, hErr := triage.NewSQLiteHistoryStore(resolvedHistoryDBPath, triage.DefaultFlakeWindow)
+		if hErr != nil {
+			fmt.Fprintf(stderr, "run: open history db %s: %v\n", resolvedHistoryDBPath, hErr)
+			return ExitConfigOrInfra
+		}
+		historyStore = hs
+		if flakeStore == nil {
+			flakeStore = hs
+			resolvedFlakePath = resolvedHistoryDBPath
+		}
+	} else if sqliteCast, ok := flakeStore.(*triage.SQLiteHistoryStore); ok {
+		historyStore = sqliteCast
+	}
+	driverBySpec := make(map[string]string, len(loaded))
+	for _, item := range loaded {
+		if item.spec != nil {
+			driverBySpec[item.path] = item.spec.Driver
+		}
 	}
 	quarantinedSet := make(map[string]bool)
 	newlyQuarantined := make(map[string]float64)
@@ -487,7 +518,7 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 			isQuarantined = wasQuarantined
 			if res.FinalState != runner.StateAborted {
 				retries := sumStepRetries(res.Steps) + res.TestRetriesUsed
-				rec, recErr := flakeStore.RecordRun(triage.RunObservation{
+				obs := triage.RunObservation{
 					RunID:       res.RunID,
 					TestID:      res.TestID,
 					Passed:      res.Passed,
@@ -495,7 +526,31 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 					RetriesUsed: retries,
 					ErrorCode:   res.ErrorCode,
 					DurationMS:  res.DurationMS,
-				})
+				}
+				var rec triage.FlakeRecord
+				var recErr error
+				if historyStore != nil {
+					rec, recErr = historyStore.RecordRunHistory(triage.RunHistoryEntry{
+						RunID:       res.RunID,
+						TestID:      res.TestID,
+						SpecFile:    res.SpecFile,
+						Env:         resolvedEnv,
+						Driver:      driverBySpec[res.SpecFile],
+						FinalState:  string(res.FinalState),
+						Passed:      res.Passed,
+						FlakyPass:   obs.FlakyPass,
+						RetriesUsed: retries,
+						LLMCalls:    res.LLMCalls,
+						LLMCostUSD:  res.LLMCostUSD,
+						ErrorCode:   res.ErrorCode,
+						DurationMS:  res.DurationMS,
+					})
+					if flakeStore != historyStore {
+						rec, recErr = flakeStore.RecordRun(obs)
+					}
+				} else {
+					rec, recErr = flakeStore.RecordRun(obs)
+				}
 				if recErr == nil && rec.Quarantined {
 					isQuarantined = true
 					if !wasQuarantined {
@@ -807,17 +862,34 @@ func runSpecs(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 	if resolvedSlackURL == "" {
 		resolvedSlackURL = strings.TrimSpace(os.Getenv("ASSAY_SLACK_WEBHOOK"))
 	}
-	if resolvedSlackURL != "" {
+	resolvedTeamsURL := strings.TrimSpace(*teamsWebhook)
+	if resolvedTeamsURL == "" {
+		resolvedTeamsURL = strings.TrimSpace(os.Getenv("ASSAY_TEAMS_WEBHOOK"))
+	}
+	if resolvedSlackURL != "" || resolvedTeamsURL != "" {
 		events := collectSlackEvents(report, resolvedEnv, strings.TrimSpace(*baseURL), newlyQuarantined)
 		if len(events) > 0 {
-			dedupePath := strings.TrimSpace(*slackDedupeStore)
-			if dedupePath == "" {
-				dedupePath = filepath.Join(".assay", "slack-dedupe.json")
+			if resolvedSlackURL != "" {
+				dedupePath := strings.TrimSpace(*slackDedupeStore)
+				if dedupePath == "" {
+					dedupePath = filepath.Join(".assay", "slack-dedupe.json")
+				}
+				slackRes := integrations.DispatchSlackAlerts(context.Background(), resolvedSlackURL, events, resolvedEnv, dedupePath, deps.SlackHTTPClient)
+				report.SlackAlerts = &slackRes
+				if slackRes.Warning != "" {
+					report.Warnings = append(report.Warnings, "warning: "+slackRes.Warning)
+				}
 			}
-			slackRes := integrations.DispatchSlackAlerts(context.Background(), resolvedSlackURL, events, resolvedEnv, dedupePath, deps.SlackHTTPClient)
-			report.SlackAlerts = &slackRes
-			if slackRes.Warning != "" {
-				report.Warnings = append(report.Warnings, "warning: "+slackRes.Warning)
+			if resolvedTeamsURL != "" {
+				dedupePath := strings.TrimSpace(*teamsDedupeStore)
+				if dedupePath == "" {
+					dedupePath = filepath.Join(".assay", "teams-dedupe.json")
+				}
+				teamsRes := integrations.DispatchTeamsAlerts(context.Background(), resolvedTeamsURL, events, resolvedEnv, dedupePath, deps.TeamsHTTPClient)
+				report.TeamsAlerts = &teamsRes
+				if teamsRes.Warning != "" {
+					report.Warnings = append(report.Warnings, "warning: "+teamsRes.Warning)
+				}
 			}
 		}
 	}

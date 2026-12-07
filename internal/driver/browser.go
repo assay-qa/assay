@@ -615,42 +615,54 @@ func (b *BrowserDriver) resolveAndAct(
 	chain := LocatorChain(target)
 	attempts := make([]LocatorAttempt, 0, len(chain))
 
-	// Snapshot interactive refs once so role locators can resolve cleanly without extra `find` waits.
-	snapRes, snapOut, snapErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
 	var snapRefs []SnapshotRef
-	if snapErr == nil && snapRes.ok(snapOut) {
-		snapRefs = parseSnapshotRefs(snapRes.Data)
+	snapLoaded := false
+	ensureSnapshot := func() {
+		if snapLoaded {
+			return
+		}
+		snapLoaded = true
+		if data, okMCP := b.tryMCPPoll(ctx, "browser_snapshot", map[string]any{"interactive": true}, probeTimeout); okMCP {
+			snapRefs = parseSnapshotRefs(data)
+			return
+		}
+		snapRes, snapOut, snapErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
+		if snapErr == nil && snapRes.ok(snapOut) {
+			snapRefs = parseSnapshotRefs(snapRes.Data)
+		}
 	}
 
 	for _, item := range chain {
 		loc := item.Locator
 
 		if cssSel, isCSS := LocatorToCSS(loc); isCSS {
-			cntRes, cntOut, cntErr := b.runCLI(ctx, []string{"get", "count", cssSel}, probeTimeout, nil)
-			if cntErr != nil {
-				return ActionResult{}, cntErr
-			}
-			if cntOut.TimedOut {
-				code, disp := ClassifyDriverError("get", cntOut.ExitCode, cntRes.errorMessage(cntOut), true)
-				attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "probe_timeout", Error: cntRes.errorMessage(cntOut)})
-				return ActionResult{
-					OK:          false,
-					ErrorCode:   code,
-					ErrorMsg:    cntRes.errorMessage(cntOut),
-					Disposition: disp,
-					Attempts:    attempts,
-					DurationMS:  time.Since(started).Milliseconds(),
-				}, nil
-			}
-			count := intFromData(cntRes.Data, "count")
-			if !cntRes.ok(cntOut) || count == 0 {
-				attempts = append(attempts, LocatorAttempt{
-					Label:  item.Label,
-					By:     loc.By,
-					Status: "not_found_count_0",
-					Error:  cntRes.errorMessage(cntOut),
-				})
-				continue
+			if len(chain) > 1 {
+				cntRes, cntOut, cntErr := b.runCLI(ctx, []string{"get", "count", cssSel}, probeTimeout, nil)
+				if cntErr != nil {
+					return ActionResult{}, cntErr
+				}
+				if cntOut.TimedOut {
+					code, disp := ClassifyDriverError("get", cntOut.ExitCode, cntRes.errorMessage(cntOut), true)
+					attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "probe_timeout", Error: cntRes.errorMessage(cntOut)})
+					return ActionResult{
+						OK:          false,
+						ErrorCode:   code,
+						ErrorMsg:    cntRes.errorMessage(cntOut),
+						Disposition: disp,
+						Attempts:    attempts,
+						DurationMS:  time.Since(started).Milliseconds(),
+					}, nil
+				}
+				count := intFromData(cntRes.Data, "count")
+				if !cntRes.ok(cntOut) || count == 0 {
+					attempts = append(attempts, LocatorAttempt{
+						Label:  item.Label,
+						By:     loc.By,
+						Status: "not_found_count_0",
+						Error:  cntRes.errorMessage(cntOut),
+					})
+					continue
+				}
 			}
 
 			args, buildErr := buildSelectorActionArgs(action, cssSel, inputVal)
@@ -697,6 +709,7 @@ func (b *BrowserDriver) resolveAndAct(
 		}
 
 		if loc.By == "role" {
+			ensureSnapshot()
 			if ref, ok := matchRoleRef(snapRefs, loc); ok {
 				args, buildErr := buildSelectorActionArgs(action, ref, inputVal)
 				if buildErr == nil {
@@ -825,9 +838,19 @@ func (b *BrowserDriver) ElementText(ctx context.Context, target spec.Target) (st
 	probeTimeout := b.cfg.ProbeTimeout
 	b.mu.RUnlock()
 
-	sel, err := b.resolveProbeSelector(ctx, target, probeTimeout)
-	if err != nil {
-		return "", err
+	var sel string
+	chain := LocatorChain(target)
+	if len(chain) == 1 {
+		if cssSel, isCSS := LocatorToCSS(chain[0].Locator); isCSS {
+			sel = cssSel
+		}
+	}
+	if sel == "" {
+		resolved, err := b.resolveProbeSelector(ctx, target, probeTimeout)
+		if err != nil {
+			return "", err
+		}
+		sel = resolved
 	}
 	if data, ok := b.tryMCPPoll(ctx, "browser_get_text", map[string]any{"selector": sel}, probeTimeout); ok {
 		if txt, okStr := data["text"].(string); okStr {

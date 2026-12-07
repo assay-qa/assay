@@ -37,6 +37,10 @@ func runCloud(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		return runCloudUploadEvidence(rest, stdout, stderr, deps)
 	case "purge-expired":
 		return runCloudPurgeExpired(rest, stdout, stderr, deps)
+	case "enqueue":
+		return runCloudEnqueue(rest, stdout, stderr, deps)
+	case "workers":
+		return runCloudWorkers(rest, stdout, stderr, deps)
 	default:
 		fmt.Fprintf(stderr, "cloud: unknown subcommand %q\n\n", sub)
 		printCloudUsage(stderr)
@@ -52,6 +56,8 @@ Subcommands:
   migrate          Apply or print PostgreSQL SRS §5 Control Plane schema migrations
   upload-evidence  Upload a verified Evidence Bundle (redactionVerified=true) to hosted storage
   purge-expired    Trigger 90-day hosted Evidence Bundle expiry cleanup
+  enqueue          Enqueue test specs into the distributed multi-OS shard queue
+  workers          List registered Linux web and macOS/Windows desktop pool workers
 `)
 }
 
@@ -285,6 +291,137 @@ func runCloudPurgeExpired(args []string, stdout, stderr io.Writer, deps Dependen
 		return writeJSON(stdout, rep)
 	}
 	fmt.Fprintf(stdout, "PURGED %d expired evidence bundle(s)\n", rep.PurgedCount)
+	return ExitOK
+}
+
+func runCloudEnqueue(args []string, stdout, stderr io.Writer, deps Dependencies) int {
+	fs := flag.NewFlagSet("cloud enqueue", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	serverURL := fs.String("server", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_URL")), "Team Cloud Control Plane base URL")
+	token := fs.String("token", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_TOKEN")), "Bearer tenant token")
+	suiteID := fs.String("suite", "", "Suite ID for enqueued shards")
+	batchID := fs.String("batch-id", "", "Optional batch ID override")
+	driverKind := fs.String("driver", "web", "Target spec driver (web|desktop|hybrid-electron)")
+	targetOS := fs.String("os", "", "Target worker OS (linux|darwin|windows)")
+	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return ExitConfigOrInfra
+	}
+	specPaths := fs.Args()
+	if strings.TrimSpace(*serverURL) == "" || len(specPaths) == 0 {
+		fmt.Fprintln(stderr, "Usage: assay cloud enqueue --server <url> --token <token> [--suite <id>] [--driver web|desktop] [--os linux|darwin|windows] [--json] <spec...>")
+		return ExitConfigOrInfra
+	}
+
+	shards := make([]cloud.ShardSpecInput, 0, len(specPaths))
+	for _, p := range specPaths {
+		clean := strings.TrimSpace(p)
+		if clean == "" {
+			continue
+		}
+		base := strings.TrimSuffix(filepath.Base(clean), ".assay.json")
+		shards = append(shards, cloud.ShardSpecInput{
+			TestID:   base,
+			SpecPath: clean,
+			Driver:   strings.TrimSpace(*driverKind),
+			TargetOS: strings.TrimSpace(*targetOS),
+		})
+	}
+	reqBody, _ := json.Marshal(cloud.EnqueueBatchRequest{
+		BatchID: strings.TrimSpace(*batchID),
+		SuiteID: strings.TrimSpace(*suiteID),
+		Specs:   shards,
+	})
+	client := deps.CloudHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(*serverURL), "/") + "/api/v1/shards/enqueue"
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	if err != nil {
+		fmt.Fprintf(stderr, "cloud enqueue: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(*token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*token))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(stderr, "cloud enqueue: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fmt.Fprintf(stderr, "cloud enqueue: HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return ExitConfigOrInfra
+	}
+	var st cloud.BatchStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		fmt.Fprintf(stderr, "cloud enqueue: decode response: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	if *jsonOut {
+		return writeJSON(stdout, st)
+	}
+	fmt.Fprintf(stdout, "ENQUEUED batch=%s shards=%d queued=%d\n", st.BatchID, st.Total, st.Queued)
+	return ExitOK
+}
+
+func runCloudWorkers(args []string, stdout, stderr io.Writer, deps Dependencies) int {
+	fs := flag.NewFlagSet("cloud workers", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	serverURL := fs.String("server", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_URL")), "Team Cloud Control Plane base URL")
+	token := fs.String("token", strings.TrimSpace(os.Getenv("ASSAY_CLOUD_TOKEN")), "Bearer tenant token")
+	jsonOut := fs.Bool("json", false, "Output machine-readable JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return ExitConfigOrInfra
+	}
+	if strings.TrimSpace(*serverURL) == "" {
+		fmt.Fprintln(stderr, "Usage: assay cloud workers --server <url> --token <token> [--json]")
+		return ExitConfigOrInfra
+	}
+	client := deps.CloudHTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	endpoint := strings.TrimRight(strings.TrimSpace(*serverURL), "/") + "/api/v1/workers"
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		fmt.Fprintf(stderr, "cloud workers: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	if strings.TrimSpace(*token) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*token))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(stderr, "cloud workers: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fmt.Fprintf(stderr, "cloud workers: HTTP %d: %s\n", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return ExitConfigOrInfra
+	}
+	var out struct {
+		Workers []cloud.WorkerNode `json:"workers"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		fmt.Fprintf(stderr, "cloud workers: decode response: %v\n", err)
+		return ExitConfigOrInfra
+	}
+	if *jsonOut {
+		return writeJSON(stdout, out)
+	}
+	for _, w := range out.Workers {
+		fmt.Fprintf(stdout, "%-18s os=%-8s status=%-8s active=%d/%d drivers=%s\n",
+			w.WorkerID, w.OS, w.Status, w.ActiveShards, w.MaxConcurrency, strings.Join(w.Drivers, ","))
+	}
 	return ExitOK
 }
 

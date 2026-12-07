@@ -13,6 +13,7 @@ import (
 // ServerConfig configures the multi-tenant Team Cloud Control Plane HTTP API.
 type ServerConfig struct {
 	Store          Store
+	Scheduler      *Scheduler
 	Pipeline       *ArtifactPipeline
 	ObjectStore    ObjectStore
 	StorageConfig  ObjectStorageConfig
@@ -23,10 +24,11 @@ type ServerConfig struct {
 // Server exposes authenticated, tenant-isolated REST endpoints for SRS §5 Control Plane entities
 // and the redacted hosted Evidence Bundle pipeline (SRS §8 Topology 3).
 type Server struct {
-	cfg      ServerConfig
-	store    Store
-	objStore ObjectStore
-	pipeline *ArtifactPipeline
+	cfg       ServerConfig
+	store     Store
+	scheduler *Scheduler
+	objStore  ObjectStore
+	pipeline  *ArtifactPipeline
 }
 
 // NewServer constructs a Control Plane HTTP Server with safe defaults.
@@ -34,6 +36,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	store := cfg.Store
 	if store == nil {
 		store = NewMemoryStore(0)
+	}
+	scheduler := cfg.Scheduler
+	if scheduler == nil {
+		scheduler = NewScheduler(store, SchedulerConfig{NowFn: cfg.RetentionNowFn})
 	}
 	objStore := cfg.ObjectStore
 	if objStore == nil {
@@ -48,10 +54,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		pipeline = NewArtifactPipeline(cfg.StorageConfig, store, objStore)
 	}
 	return &Server{
-		cfg:      cfg,
-		store:    store,
-		objStore: objStore,
-		pipeline: pipeline,
+		cfg:       cfg,
+		store:     store,
+		scheduler: scheduler,
+		objStore:  objStore,
+		pipeline:  pipeline,
 	}, nil
 }
 
@@ -217,6 +224,62 @@ func (s *Server) Handler() http.Handler {
 			rec.TenantID = ident.TenantID
 			saved, err := s.store.RecordModelInvocation(r.Context(), rec)
 			handleStoreResultCode(w, http.StatusCreated, saved, err)
+
+		case p == "/api/v1/workers/register" && r.Method == http.MethodPost:
+			var req WorkerRegistrationRequest
+			if !decodeJSONBody(w, r, 256<<10, &req) {
+				return
+			}
+			node, err := s.scheduler.RegisterWorker(req)
+			handleStoreResultCode(w, http.StatusCreated, node, err)
+		case p == "/api/v1/workers" && r.Method == http.MethodGet:
+			writeCloudJSON(w, http.StatusOK, map[string]any{"workers": s.scheduler.ListWorkers(ident.TenantID)})
+		case strings.HasPrefix(p, "/api/v1/workers/") && strings.HasSuffix(p, "/heartbeat") && r.Method == http.MethodPost:
+			workerID := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(p, "/api/v1/workers/"), "/heartbeat"))
+			var body struct {
+				LeaseTokens []string `json:"leaseTokens"`
+			}
+			if !decodeJSONBody(w, r, 256<<10, &body) {
+				return
+			}
+			renewed, err := s.scheduler.Heartbeat(workerID, body.LeaseTokens)
+			handleStoreResult(w, map[string]any{"renewed": renewed}, err)
+
+		case p == "/api/v1/shards/enqueue" && r.Method == http.MethodPost:
+			var req EnqueueBatchRequest
+			if !decodeJSONBody(w, r, 4<<20, &req) {
+				return
+			}
+			st, err := s.scheduler.EnqueueBatch(ident.TenantID, req)
+			handleStoreResultCode(w, http.StatusCreated, st, err)
+		case p == "/api/v1/shards/claim" && r.Method == http.MethodPost:
+			var req ClaimRequest
+			if !decodeJSONBody(w, r, 64<<10, &req) {
+				return
+			}
+			shards, err := s.scheduler.ClaimShards(req.WorkerID, req.MaxCount)
+			handleStoreResult(w, map[string]any{"shards": shards}, err)
+		case p == "/api/v1/shards/reap" && r.Method == http.MethodPost:
+			now := time.Now().UTC()
+			if s.cfg.RetentionNowFn != nil {
+				now = s.cfg.RetentionNowFn().UTC()
+			}
+			writeCloudJSON(w, http.StatusOK, s.scheduler.ReapStaleWorkers(now))
+		case strings.HasPrefix(p, "/api/v1/shards/batches/") && r.Method == http.MethodGet:
+			batchID := strings.TrimSpace(strings.TrimPrefix(p, "/api/v1/shards/batches/"))
+			st, err := s.scheduler.GetBatchStatus(ident.TenantID, batchID)
+			handleStoreResult(w, st, err)
+		case strings.HasPrefix(p, "/api/v1/shards/") && strings.HasSuffix(p, "/complete") && r.Method == http.MethodPost:
+			jobID := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(p, "/api/v1/shards/"), "/complete"))
+			var req CompleteShardRequest
+			if !decodeJSONBody(w, r, 2<<20, &req) {
+				return
+			}
+			if req.JobID == "" {
+				req.JobID = jobID
+			}
+			job, err := s.scheduler.CompleteShard(r.Context(), req)
+			handleStoreResult(w, map[string]any{"shard": job}, err)
 
 		default:
 			writeCloudError(w, &CloudError{Code: ErrCodeNotFound, HTTPStatus: http.StatusNotFound, Message: "unknown control plane endpoint"})

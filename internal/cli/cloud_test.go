@@ -115,4 +115,33 @@ func TestCLICloudMigrateAndUploadEvidenceRedactionGate(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(objRoot, "tenants", "acme-org", "runs", "run_good", "tst_1", "network.scrubbed.har")); statErr != nil {
 		t.Fatalf("expected scrubbed HAR persisted under tenant prefix: %v", statErr)
 	}
+
+	// 4. `assay cloud enqueue` and `assay cloud workers` talk to Control Plane scheduler cleanly.
+	var enqOut, enqErr bytes.Buffer
+	codeEnq := ExecuteWithDeps([]string{
+		"cloud", "enqueue",
+		"--server", "http://cloud.assay.local",
+		"--token", "tok-ci",
+		"--suite", "suite-core",
+		"--driver", "web",
+		"--os", "linux",
+		"--json",
+		"tests/a.assay.json",
+		"tests/b.assay.json",
+	}, &enqOut, &enqErr, deps)
+	var enqStatus cloud.BatchStatus
+	if err := json.Unmarshal(enqOut.Bytes(), &enqStatus); codeEnq != ExitOK || err != nil || enqStatus.Total != 2 || enqStatus.Queued != 2 {
+		t.Fatalf("cloud enqueue failed code=%d err=%v status=%+v stdout=%s stderr=%s", codeEnq, err, enqStatus, enqOut.String(), enqErr.String())
+	}
+
+	var wrkOut, wrkErr bytes.Buffer
+	codeWrk := ExecuteWithDeps([]string{
+		"cloud", "workers",
+		"--server", "http://cloud.assay.local",
+		"--token", "tok-ci",
+		"--json",
+	}, &wrkOut, &wrkErr, deps)
+	if codeWrk != ExitOK || !strings.Contains(wrkOut.String(), `"workers"`) {
+		t.Fatalf("cloud workers failed code=%d stdout=%s stderr=%s", codeWrk, wrkOut.String(), wrkErr.String())
+	}
 }

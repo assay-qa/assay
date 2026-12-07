@@ -160,9 +160,9 @@ func TestLinuxXvfbDesktopAndHybridVideoCaptureWithDrawboxMasking(t *testing.T) {
 	var stepEpochMS float64
 	nativeRunner := func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
 		switch {
-		case len(args) >= 3 && args[0] == "session" && args[1] == "start":
+		case containsSlicePair(args, "session", "start"):
 			return CommandOutput{Stdout: `{"success":true,"data":{"session_id":"xvfb_native"}}`}, nil
-		case len(args) >= 2 && args[0] == "trace" && args[1] == "show":
+		case containsSlicePair(args, "trace", "show"):
 			return CommandOutput{Stdout: `{"success":true,"data":{"events":[{"event":"click_save","ts_ms":` + formatFloatMS(stepEpochMS) + `}]}}`}, nil
 		default:
 			return CommandOutput{Stdout: `{"success":true,"data":{}}`}, nil
@@ -214,7 +214,7 @@ func TestLinuxXvfbDesktopAndHybridVideoCaptureWithDrawboxMasking(t *testing.T) {
 	var hybridEpochMS float64
 	deskMock := NewDesktopDriver(
 		WithDesktopCommandRunner(func(_ context.Context, _ string, args []string, _ []string) (CommandOutput, error) {
-			if len(args) >= 2 && args[0] == "trace" && args[1] == "show" {
+			if containsSlicePair(args, "trace", "show") {
 				return CommandOutput{Stdout: `{"success":true,"data":{"events":[{"event":"electron_save","ts_ms":` + formatFloatMS(hybridEpochMS) + `}]}}`}, nil
 			}
 			return CommandOutput{Stdout: `{"success":true,"data":{"session_id":"xvfb_hybrid"}}`}, nil

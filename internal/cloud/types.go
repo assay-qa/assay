@@ -27,8 +27,14 @@ const (
 	ErrCodeRedactionRequired = evidence.ErrCodeRedaction
 	ErrCodeTenantRequired    = "ASY-CLOUD-TENANT"
 	ErrCodeUnauthorized      = "ASY-CLOUD-AUTH"
+	ErrCodeForbidden         = "ASY-CLOUD-FORBIDDEN"
 	ErrCodeNotFound          = "ASY-CLOUD-NOT_FOUND"
 	ErrCodeBadRequest        = "ASY-CLOUD-BAD_REQ"
+
+	RoleViewer  = "viewer"
+	RoleAnalyst = "analyst"
+	RoleLead    = "lead"
+	RoleAdmin   = "admin"
 )
 
 // CloudError represents an HTTP/domain error emitted by Control Plane endpoints.
@@ -47,6 +53,16 @@ type TenantIdentity struct {
 	TenantID string `json:"tenantId"`
 	Role     string `json:"role,omitempty"`
 	Actor    string `json:"actor,omitempty"`
+}
+
+// IsViewerOnly reports whether ident is an unlimited free read-only Viewer/PM seat.
+func (id TenantIdentity) IsViewerOnly() bool {
+	return id.Role == "" || id.Role == RoleViewer || id.Role == "pm"
+}
+
+// CanAdmin reports whether ident holds Lead/Admin mutation privileges.
+func (id TenantIdentity) CanAdmin() bool {
+	return id.Role == RoleAdmin || id.Role == RoleLead
 }
 
 // SuiteRecord maps to the SRS §5 SUITE entity partitioned by TenantID.

@@ -8,16 +8,21 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/assay-qa/assay/internal/coverage"
 )
 
 // ServerConfig configures the multi-tenant Team Cloud Control Plane HTTP API.
 type ServerConfig struct {
 	Store          Store
 	Scheduler      *Scheduler
+	SyncQueue      *CoverageSyncQueue
+	AIGateway      *AIGateway
 	Pipeline       *ArtifactPipeline
 	ObjectStore    ObjectStore
 	StorageConfig  ObjectStorageConfig
 	TenantTokens   map[string]TenantIdentity
+	WebhookSecret  string
 	RetentionNowFn func() time.Time
 }
 
@@ -27,6 +32,8 @@ type Server struct {
 	cfg       ServerConfig
 	store     Store
 	scheduler *Scheduler
+	syncQueue *CoverageSyncQueue
+	aiGateway *AIGateway
 	objStore  ObjectStore
 	pipeline  *ArtifactPipeline
 }
@@ -40,6 +47,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	scheduler := cfg.Scheduler
 	if scheduler == nil {
 		scheduler = NewScheduler(store, SchedulerConfig{NowFn: cfg.RetentionNowFn})
+	}
+	syncQueue := cfg.SyncQueue
+	if syncQueue == nil {
+		syncQueue = NewCoverageSyncQueue(nil, 0, 0, cfg.RetentionNowFn)
+	}
+	aiGateway := cfg.AIGateway
+	if aiGateway == nil {
+		aiGateway = NewAIGateway(store, nil)
 	}
 	objStore := cfg.ObjectStore
 	if objStore == nil {
@@ -57,6 +72,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg:       cfg,
 		store:     store,
 		scheduler: scheduler,
+		syncQueue: syncQueue,
+		aiGateway: aiGateway,
 		objStore:  objStore,
 		pipeline:  pipeline,
 	}, nil
@@ -71,12 +88,28 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 
+		// Bidirectional Jira/Linear inbound webhook handlers verify HMAC signatures when configured.
+		if (p == "/api/v1/webhooks/jira" || p == "/api/v1/webhooks/linear") && r.Method == http.MethodPost {
+			s.handleTrackerWebhook(w, r, p == "/api/v1/webhooks/linear")
+			return
+		}
+
 		ident, ok := s.authenticate(r)
 		if !ok {
 			writeCloudError(w, &CloudError{
 				Code:       ErrCodeUnauthorized,
 				HTTPStatus: http.StatusUnauthorized,
 				Message:    "missing or invalid Bearer tenant token",
+			})
+			return
+		}
+
+		// BRD §5: Unlimited free Viewer/PM seats are strictly read-only on all mutating endpoints.
+		if ident.IsViewerOnly() && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeCloudError(w, &CloudError{
+				Code:       ErrCodeForbidden,
+				HTTPStatus: http.StatusForbidden,
+				Message:    "viewer seat is strictly read-only; mutation requires analyst/lead/admin role",
 			})
 			return
 		}
@@ -281,10 +314,111 @@ func (s *Server) Handler() http.Handler {
 			job, err := s.scheduler.CompleteShard(r.Context(), req)
 			handleStoreResult(w, map[string]any{"shard": job}, err)
 
+		case p == "/api/v1/analytics/trends" && r.Method == http.MethodGet:
+			days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+			now := time.Now().UTC()
+			if s.cfg.RetentionNowFn != nil {
+				now = s.cfg.RetentionNowFn().UTC()
+			}
+			rep, err := ComputeTrendAnalytics(r.Context(), s.store, ident, r.URL.Query().Get("suiteId"), days, now)
+			handleStoreResult(w, rep, err)
+
+		case p == "/api/v1/integrations/push-coverage" && r.Method == http.MethodPost:
+			var body struct {
+				Provider string          `json:"provider"`
+				Matrix   coverage.Matrix `json:"matrix"`
+			}
+			if !decodeJSONBody(w, r, 2<<20, &body) {
+				return
+			}
+			job := s.syncQueue.Enqueue(ident.TenantID, body.Provider, body.Matrix)
+			writeCloudJSON(w, http.StatusAccepted, job)
+		case p == "/api/v1/integrations/push-queue" && r.Method == http.MethodGet:
+			writeCloudJSON(w, http.StatusOK, map[string]any{"jobs": s.syncQueue.ListJobs(ident.TenantID)})
+
+		case p == "/api/v1/ai/budget" && r.Method == http.MethodGet:
+			usage, err := s.aiGateway.GetUsage(r.Context(), ident.TenantID)
+			handleStoreResult(w, usage, err)
+		case p == "/api/v1/ai/budget" && (r.Method == http.MethodPut || r.Method == http.MethodPost):
+			if !ident.CanAdmin() {
+				writeCloudError(w, &CloudError{
+					Code:       ErrCodeForbidden,
+					HTTPStatus: http.StatusForbidden,
+					Message:    "updating org AI spend caps requires admin or lead seat",
+				})
+				return
+			}
+			var pol OrgAIBudgetPolicy
+			if !decodeJSONBody(w, r, 64<<10, &pol) {
+				return
+			}
+			pol.TenantID = ident.TenantID
+			saved, err := s.aiGateway.SetPolicy(pol)
+			handleStoreResult(w, saved, err)
+		case p == "/api/v1/ai/invoke" && r.Method == http.MethodPost:
+			var req AIGatewayRequest
+			if !decodeJSONBody(w, r, 2<<20, &req) {
+				return
+			}
+			res, err := s.aiGateway.Invoke(r.Context(), ident.TenantID, req)
+			handleStoreResult(w, res, err)
+
 		default:
 			writeCloudError(w, &CloudError{Code: ErrCodeNotFound, HTTPStatus: http.StatusNotFound, Message: "unknown control plane endpoint"})
 		}
 	})
+}
+
+func (s *Server) handleTrackerWebhook(w http.ResponseWriter, r *http.Request, isLinear bool) {
+	bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		writeCloudError(w, &CloudError{Code: ErrCodeBadRequest, HTTPStatus: http.StatusBadRequest, Message: err.Error()})
+		return
+	}
+	sig := r.Header.Get("X-Hub-Signature-256")
+	if isLinear && r.Header.Get("Linear-Signature") != "" {
+		sig = r.Header.Get("Linear-Signature")
+	}
+	if !VerifyWebhookHMAC(s.cfg.WebhookSecret, sig, bodyBytes) {
+		writeCloudError(w, &CloudError{Code: ErrCodeUnauthorized, HTTPStatus: http.StatusUnauthorized, Message: "invalid webhook HMAC signature"})
+		return
+	}
+
+	tenantID := ""
+	if ident, ok := s.authenticate(r); ok {
+		if ident.IsViewerOnly() {
+			writeCloudError(w, &CloudError{Code: ErrCodeForbidden, HTTPStatus: http.StatusForbidden, Message: "viewer seat cannot mutate ACs"})
+			return
+		}
+		tenantID = ident.TenantID
+	} else {
+		tenantID = strings.TrimSpace(r.Header.Get("X-Assay-Tenant"))
+		if tenantID == "" {
+			tenantID = strings.TrimSpace(r.URL.Query().Get("tenantId"))
+		}
+	}
+	if tenantID == "" {
+		writeCloudError(w, &CloudError{Code: ErrCodeTenantRequired, HTTPStatus: http.StatusBadRequest, Message: "tenantId is required for webhook sync"})
+		return
+	}
+
+	var parsed []AcceptanceCriterionRecord
+	if isLinear {
+		parsed, err = ParseLinearWebhookACs(tenantID, bodyBytes)
+	} else {
+		parsed, err = ParseJiraWebhookACs(tenantID, bodyBytes)
+	}
+	if err != nil {
+		writeCloudError(w, err)
+		return
+	}
+	for _, ac := range parsed {
+		if _, uErr := s.store.UpsertAcceptanceCriterion(r.Context(), ac); uErr != nil {
+			writeCloudError(w, uErr)
+			return
+		}
+	}
+	writeCloudJSON(w, http.StatusOK, map[string]any{"synced": len(parsed), "acceptanceCriteria": parsed})
 }
 
 func (s *Server) authenticate(r *http.Request) (TenantIdentity, bool) {

@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/assay-qa/assay/internal/cloud"
 	"github.com/assay-qa/assay/internal/coverage"
 	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/evidence"
@@ -61,6 +63,8 @@ func (s *Server) routeAuthenticatedAPI(w http.ResponseWriter, r *http.Request) {
 		s.handleCreateBug(w, r)
 	case path == "/api/v1/coverage" && r.Method == http.MethodGet:
 		s.handleCoverage(w, r)
+	case path == "/api/v1/analytics/trends" && r.Method == http.MethodGet:
+		s.handleAnalyticsTrends(w, r)
 	default:
 		writeJSONError(w, http.StatusNotFound, "ASY-STUDIO-NOT_FOUND", "unknown Studio API route")
 	}
@@ -1159,4 +1163,81 @@ func findFailingStep(res runner.RunResult) string {
 		return res.Steps[len(res.Steps)-1].StepID
 	}
 	return ""
+}
+
+func (s *Server) handleAnalyticsTrends(w http.ResponseWriter, r *http.Request) {
+	store := cloud.NewMemoryStore(triage.DefaultFlakeWindow)
+	suiteID := strings.TrimSpace(r.URL.Query().Get("suiteId"))
+	if suiteID == "" {
+		suiteID = "local-workspace"
+	}
+	_, _ = store.UpsertSuite(r.Context(), cloud.SuiteRecord{
+		TenantID: "local",
+		SuiteID:  suiteID,
+		Name:     firstNonEmptyStr(s.cfg.EnvName, "Local Workspace"),
+		Env:      s.cfg.EnvName,
+	})
+
+	s.mu.RLock()
+	for _, runID := range s.runOrder {
+		rec := s.runs[runID]
+		if rec == nil || rec.TestID == "" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339, rec.RecordedAtUTC)
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		_, _, _ = store.RecordRun(r.Context(), cloud.RunRecord{
+			TenantID:   "local",
+			RunID:      rec.RunID,
+			SuiteID:    suiteID,
+			TestID:     rec.TestID,
+			SpecFile:   rec.SpecFile,
+			Env:        s.cfg.EnvName,
+			FinalState: string(rec.Result.FinalState),
+			Passed:     rec.Result.Passed,
+			LLMCalls:   rec.Result.LLMCalls,
+			LLMCostUSD: rec.Result.LLMCostUSD,
+			ErrorCode:  rec.Result.ErrorCode,
+			DurationMS: rec.Result.DurationMS,
+			RecordedAt: ts,
+		})
+	}
+	s.mu.RUnlock()
+
+	var acFiles []string
+	if strings.TrimSpace(s.cfg.DefaultACFile) != "" {
+		if resolved, ok := s.resolveSafeWorkPath(s.cfg.DefaultACFile); ok {
+			acFiles = append(acFiles, resolved)
+		}
+	}
+	eng := coverage.NewEngine(s.cfg.CoverageRouter)
+	if mat, cErr := eng.Compute(r.Context(), coverage.Options{
+		SpecDir:        s.cfg.WorkDir,
+		ACFiles:        acFiles,
+		FlakeStorePath: s.cfg.FlakeStorePath,
+	}); cErr == nil {
+		for _, ent := range mat.Entries {
+			_, _ = store.UpsertAcceptanceCriterion(r.Context(), cloud.AcceptanceCriterionRecord{
+				TenantID: "local",
+				ACID:     ent.ACID,
+				SuiteID:  suiteID,
+				Title:    ent.Text,
+				Status:   string(ent.Status),
+			})
+		}
+	}
+
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	rep, err := cloud.ComputeTrendAnalytics(r.Context(), store, cloud.TenantIdentity{
+		TenantID: "local",
+		Role:     cloud.RoleAdmin,
+		Actor:    "local-studio",
+	}, r.URL.Query().Get("suiteId"), days, time.Now().UTC())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ASY-STUDIO-ERR", err.Error())
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, rep)
 }

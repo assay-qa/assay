@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ApprovalItem, ApproverRole } from '../types/assay';
+import type { ApprovalItem, ApproverRole, SeatRole } from '../types/assay';
 import { evidenceArtifactURL } from '../lib/api';
 import { lookupErrorCode } from '../lib/errorCatalog';
 
 interface HealDiffModalProps {
   item: ApprovalItem;
   busy: boolean;
+  seatRole?: SeatRole;
   errorMessage?: string | null;
   onClose: () => void;
+  onEscalate?: (approvalId: string, reason: string) => Promise<void>;
   onDecide: (
     approvalId: string,
     decision: 'APPROVE' | 'REJECT',
@@ -20,9 +22,18 @@ interface HealDiffModalProps {
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: HealDiffModalProps) {
+export function HealDiffModal({
+  item,
+  busy,
+  seatRole,
+  errorMessage,
+  onClose,
+  onEscalate,
+  onDecide,
+}: HealDiffModalProps) {
   const draft = item.draft;
   const requiresLead = Boolean(draft.risk?.requiresLeadApproval || draft.proposal?.requiresLeadApproval);
+  const isViewer = seatRole === 'viewer';
   const [role, setRole] = useState<ApproverRole>('analyst');
   const [comment, setComment] = useState('');
 
@@ -220,32 +231,53 @@ export function HealDiffModal({ item, busy, errorMessage, onClose, onDecide }: H
             </div>
           </div>
 
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button
-              type="button"
-              className="btn-danger"
-              disabled={busy}
-              onClick={() => void onDecide(item.id, 'REJECT', role, comment || 'Rejected in Studio')}
-            >
-              Reject &amp; Mark Bug
-            </button>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy || analystBlockedOnExpectation}
-              onClick={() => void onDecide(item.id, 'APPROVE', role, comment, { openPr: true })}
-            >
-              {busy ? 'Opening GitHub PR...' : 'Approve & Open GitHub PR'}
-            </button>
-            <button
-              type="button"
-              className="btn-primary"
-              disabled={busy || analystBlockedOnExpectation}
-              onClick={() => void onDecide(item.id, 'APPROVE', role, comment)}
-            >
-              {busy ? 'Running Dry-Run Replay...' : 'Approve & Run Dry-Run Commit'}
-            </button>
-          </div>
+          {isViewer ? (
+            <div className="notice-bar" role="status">
+              <span>Viewer seats are strictly read-only (ASY-CLOUD-FORBIDDEN); approval decisions require Author or QA Lead access.</span>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, flexWrap: 'wrap' }}>
+              {requiresLead && role !== 'lead' && onEscalate && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  onClick={() =>
+                    void onEscalate(
+                      item.id,
+                      comment || 'Escalated EXPECTATION_CHANGE diff for mandatory QA Lead sign-off',
+                    )
+                  }
+                >
+                  Escalate to QA Lead
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={busy}
+                onClick={() => void onDecide(item.id, 'REJECT', role, comment || 'Rejected in Studio')}
+              >
+                Reject &amp; Mark Bug
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy || analystBlockedOnExpectation}
+                onClick={() => void onDecide(item.id, 'APPROVE', role, comment, { openPr: true })}
+              >
+                {busy ? 'Opening GitHub PR...' : 'Approve & Open GitHub PR'}
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy || analystBlockedOnExpectation}
+                onClick={() => void onDecide(item.id, 'APPROVE', role, comment)}
+              >
+                {busy ? 'Running Dry-Run Replay...' : 'Approve & Run Dry-Run Commit'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

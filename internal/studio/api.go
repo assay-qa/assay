@@ -28,43 +28,162 @@ import (
 	"github.com/assay-qa/assay/internal/triage"
 )
 
-func (s *Server) routeAuthenticatedAPI(w http.ResponseWriter, r *http.Request) {
+func (s *Server) studioAuthorize(w http.ResponseWriter, ident cloud.TenantIdentity, perm cloud.Permission) bool {
+	if cErr := cloud.Authorize(ident, perm); cErr != nil {
+		writeJSONError(w, cErr.HTTPStatus, cErr.Code, cErr.Message)
+		return false
+	}
+	return true
+}
+
+func (s *Server) studioRecordAudit(ctx context.Context, w http.ResponseWriter, ident cloud.TenantIdentity, action, resourceType, resourceID, outcome, errCode string, meta map[string]any) bool {
+	if s.audit == nil {
+		return true
+	}
+	normRole, _ := cloud.NormalizeRole(ident.Role)
+	actor := firstNonEmptyStr(ident.Actor, ident.Email, ident.UserID, normRole, "local-studio")
+	_, err := s.audit.Record(ctx, cloud.AuditEvent{
+		TenantID:     firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local"),
+		Actor:        actor,
+		ActorRole:    normRole,
+		Action:       action,
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+		Outcome:      outcome,
+		ErrorCode:    errCode,
+		Metadata:     meta,
+		RecordedAt:   time.Now().UTC(),
+	})
+	if err != nil && s.audit.StrictCompliance() {
+		var ce *cloud.CloudError
+		if errors.As(err, &ce) {
+			writeJSONError(w, ce.HTTPStatus, ce.Code, ce.Message)
+		} else {
+			writeJSONError(w, http.StatusServiceUnavailable, cloud.ErrCodeAuditUnavailable, err.Error())
+		}
+		return false
+	}
+	return true
+}
+
+func (s *Server) routeAuthenticatedAPI(w http.ResponseWriter, r *http.Request, ident cloud.TenantIdentity) {
 	path := r.URL.Path
 	switch {
 	case path == "/api/v1/runs" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
 		s.handleListRuns(w, r)
 	case path == "/api/v1/runs" && r.Method == http.MethodPost:
-		s.handleCreateRun(w, r)
+		if !s.studioAuthorize(w, ident, cloud.PermRunsWrite) {
+			return
+		}
+		s.handleCreateRun(w, r, ident)
 	case strings.HasPrefix(path, "/api/v1/runs/"):
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
 		s.handleRunSubroute(w, r)
+	case path == "/api/v1/approvals/lead-queue" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
+		s.handleLeadQueue(w, r, ident)
 	case path == "/api/v1/approvals" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
 		s.handleListApprovals(w, r)
+	case strings.HasPrefix(path, "/api/v1/approvals/") && strings.HasSuffix(path, "/escalate") && r.Method == http.MethodPost:
+		if !s.studioAuthorize(w, ident, cloud.PermHealEscalate) {
+			return
+		}
+		s.handleEscalateApproval(w, r, ident)
 	case strings.HasPrefix(path, "/api/v1/approvals/") && strings.HasSuffix(path, "/decide") && r.Method == http.MethodPost:
-		s.handleDecideApproval(w, r)
+		if !s.studioAuthorize(w, ident, cloud.PermHealApproveLocator) {
+			return
+		}
+		s.handleDecideApproval(w, r, ident)
 	case path == "/api/v1/recorder/steps" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
 		writeJSONResponse(w, http.StatusOK, map[string]any{
 			"recording": s.tap.Recording(),
 			"steps":     s.tap.Steps(),
 		})
 	case path == "/api/v1/recorder/steps" && r.Method == http.MethodDelete:
+		if !s.studioAuthorize(w, ident, cloud.PermTestsWrite) {
+			return
+		}
 		s.tap.Reset()
 		writeJSONResponse(w, http.StatusOK, map[string]any{"cleared": true})
 	case path == "/api/v1/recorder/recording" && r.Method == http.MethodPost:
+		if !s.studioAuthorize(w, ident, cloud.PermTestsWrite) {
+			return
+		}
 		s.handleToggleRecording(w, r)
 	case path == "/api/v1/specs" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
 		s.handleSpecsGet(w, r)
 	case path == "/api/v1/specs" && r.Method == http.MethodPut:
-		s.handleSpecsPut(w, r)
+		if !s.studioAuthorize(w, ident, cloud.PermTestsWrite) {
+			return
+		}
+		s.handleSpecsPut(w, r, ident)
 	case path == "/api/v1/generate" && r.Method == http.MethodPost:
+		if !s.studioAuthorize(w, ident, cloud.PermTestsWrite) {
+			return
+		}
 		s.handleGenerate(w, r)
 	case path == "/api/v1/explore" && r.Method == http.MethodPost:
+		if !s.studioAuthorize(w, ident, cloud.PermTestsWrite) {
+			return
+		}
 		s.handleExplore(w, r)
 	case path == "/api/v1/integrations/bugs" && r.Method == http.MethodPost:
+		if !s.studioAuthorize(w, ident, cloud.PermIntegrationsWrite) {
+			return
+		}
 		s.handleCreateBug(w, r)
 	case path == "/api/v1/coverage" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
 		s.handleCoverage(w, r)
 	case path == "/api/v1/analytics/trends" && r.Method == http.MethodGet:
-		s.handleAnalyticsTrends(w, r)
+		if !s.studioAuthorize(w, ident, cloud.PermRead) {
+			return
+		}
+		s.handleAnalyticsTrends(w, r, ident)
+	case path == "/api/v1/audit/events" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermAuditRead) {
+			return
+		}
+		events, err := s.audit.ListTenant(r.Context(), firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local"))
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ASY-AUD-ERR", err.Error())
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, map[string]any{"events": events, "strictCompliance": s.audit.StrictCompliance()})
+	case path == "/api/v1/audit/verify" && r.Method == http.MethodGet:
+		if !s.studioAuthorize(w, ident, cloud.PermAuditRead) {
+			return
+		}
+		rep, err := s.audit.Verify(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "ASY-AUD-ERR", err.Error())
+			return
+		}
+		writeJSONResponse(w, http.StatusOK, rep)
+	case path == "/api/v1/release-signoff" && r.Method == http.MethodPost:
+		if !s.studioAuthorize(w, ident, cloud.PermSignOffExport) {
+			_ = s.studioRecordAudit(r.Context(), w, ident, "RELEASE_SIGNOFF_DENIED", "release_signoff", "", "DENIED", cloud.ErrCodeRoleDenied, nil)
+			return
+		}
+		s.handleReleaseSignOff(w, r, ident)
 	default:
 		writeJSONError(w, http.StatusNotFound, "ASY-STUDIO-NOT_FOUND", "unknown Studio API route")
 	}
@@ -82,7 +201,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, _ *http.Request) {
 	writeJSONResponse(w, http.StatusOK, map[string]any{"runs": runs})
 }
 
-func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request, ident cloud.TenantIdentity) {
 	var body struct {
 		SpecPath  string `json:"specPath"`
 		BaseURL   string `json:"baseUrl"`
@@ -252,6 +371,13 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !s.studioRecordAudit(r.Context(), w, ident, "RUN_VERDICT", "run", res.RunID, "ALLOWED", "", map[string]any{
+		"testId":     res.TestID,
+		"finalState": res.FinalState,
+		"passed":     res.Passed,
+	}) {
+		return
+	}
 	s.RegisterRun(rec)
 	writeJSONResponse(w, http.StatusOK, rec)
 }
@@ -350,7 +476,7 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, _ *http.Request) {
 	writeJSONResponse(w, http.StatusOK, map[string]any{"approvals": items})
 }
 
-func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request, ident cloud.TenantIdentity) {
 	trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/approvals/")
 	approvalID := strings.TrimSuffix(trimmed, "/decide")
 	approvalID = strings.TrimSpace(approvalID)
@@ -377,9 +503,13 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", "decision must be APPROVE or REJECT")
 		return
 	}
-	role := strings.ToLower(strings.TrimSpace(body.Role))
-	if role == "" {
-		role = heal.ApproverAnalyst
+	effectiveRole, okRole := cloud.ClampRole(ident.Role, body.Role)
+	if !okRole {
+		writeJSONError(w, http.StatusForbidden, heal.ErrCodeInvalidRole, fmt.Sprintf("invalid approver role %q", body.Role))
+		return
+	}
+	if strings.TrimSpace(body.Role) == "" && strings.EqualFold(ident.Role, cloud.RoleAdmin) {
+		effectiveRole = cloud.RoleAdmin
 	}
 
 	item := s.lookupApproval(approvalID)
@@ -389,12 +519,18 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if decision == "REJECT" {
+		if !s.studioRecordAudit(r.Context(), w, ident, "APPROVAL_REJECTED", "approval", approvalID, "ALLOWED", "", map[string]any{
+			"role":    effectiveRole,
+			"comment": strings.TrimSpace(body.Comment),
+		}) {
+			return
+		}
 		s.mu.Lock()
 		item.Draft.Status = heal.StatusRejected
 		item.Draft.Approval = &heal.ApprovalDecision{
 			Approved:       false,
 			HTTPStatus:     http.StatusOK,
-			ApprovedByRole: role,
+			ApprovedByRole: effectiveRole,
 			AuditReason:    strings.TrimSpace(body.Comment),
 			Reason:         "rejected via Studio UI",
 		}
@@ -408,6 +544,40 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 			"applied":  false,
 			"decision": "REJECT",
 			"approval": snapshot,
+		})
+		return
+	}
+
+	// Enforce ADR-007 & audit-log failed non-Lead EXPECTATION_CHANGE attempts BEFORE mutating spec/dry-run.
+	preliminaryRisk := item.Draft.Risk
+	requiresLead := item.Draft.Proposal.RequiresLeadApproval || item.Draft.Proposal.PatchType == heal.PatchExpectationChange
+	if preliminaryRisk != nil && (preliminaryRisk.RequiresLeadApproval || preliminaryRisk.EffectivePatchType == heal.PatchExpectationChange) {
+		requiresLead = true
+	}
+	if requiresLead && effectiveRole != cloud.RoleLead && effectiveRole != cloud.RoleAdmin {
+		if !s.studioRecordAudit(r.Context(), w, ident, "APPROVAL_DENIED_LEAD_REQ", "approval", approvalID, "DENIED", heal.ErrCodeLeadRequired, map[string]any{
+			"patchType":     item.Draft.Proposal.PatchType,
+			"effectiveRole": effectiveRole,
+			"comment":       strings.TrimSpace(body.Comment),
+		}) {
+			return
+		}
+		s.escalation.TrackAndNotify(r.Context(), firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local"), cloud.ApprovalRecord{
+			TenantID:             firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local"),
+			ApprovalID:           item.ID,
+			RunID:                item.RunID,
+			TestID:               item.TestID,
+			SpecFile:             item.Draft.SpecFile,
+			PatchType:            item.Draft.Proposal.PatchType,
+			RequiresLeadApproval: true,
+			Status:               item.Draft.Status,
+			Draft:                item.Draft,
+		}, firstNonEmptyStr(ident.Actor, effectiveRole), "Non-Lead approval blocked; escalated to QA Lead queue", nil)
+		writeJSONResponse(w, http.StatusForbidden, map[string]any{
+			"applied":   false,
+			"errorCode": heal.ErrCodeLeadRequired,
+			"error":     "EXPECTATION_CHANGE requires QA Lead approval; non-Lead rejected (ASY-AUTH-LEAD_REQ)",
+			"approval":  *item,
 		})
 		return
 	}
@@ -432,11 +602,19 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "ASY-DRV-INFRA", rErr.Error())
 		return
 	}
+	if s.audit != nil && s.audit.StrictCompliance() {
+		if !s.studioRecordAudit(r.Context(), w, ident, "APPROVAL_APPLY_ATTEMPT", "approval", approvalID, "ALLOWED", "", map[string]any{
+			"role":      effectiveRole,
+			"patchType": item.Draft.Proposal.PatchType,
+		}) {
+			return
+		}
+	}
 
 	applyRes, applyErr := heal.ApproveAndApply(r.Context(), heal.ApplyRequest{
 		SpecPath:     item.Draft.SpecFile,
 		Proposal:     *item.Draft.Proposal,
-		ApproverRole: role,
+		ApproverRole: effectiveRole,
 		AuditReason:  body.Comment,
 		Runner:       dryRunner,
 	})
@@ -463,6 +641,7 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 			}
 			snapshot := *item
 			s.mu.Unlock()
+			_ = s.studioRecordAudit(r.Context(), w, ident, "APPROVAL_DENIED_LEAD_REQ", "approval", approvalID, "DENIED", appErr.Code, map[string]any{"role": effectiveRole})
 			writeJSONResponse(w, appErr.HTTPStatus, map[string]any{
 				"applied":   false,
 				"errorCode": appErr.Code,
@@ -497,6 +676,14 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 	}
 	snapshot := *item
 	s.mu.Unlock()
+
+	if !(s.audit != nil && s.audit.StrictCompliance()) {
+		_ = s.studioRecordAudit(r.Context(), w, ident, "APPROVAL_APPROVED", "approval", approvalID, "ALLOWED", "", map[string]any{
+			"role":      effectiveRole,
+			"patchType": applyRes.Risk.EffectivePatchType,
+			"comment":   strings.TrimSpace(body.Comment),
+		})
+	}
 
 	respPayload := map[string]any{
 		"applied":  true,
@@ -542,7 +729,7 @@ func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
 			Draft:                 snapshot.Draft,
 			PatchedSpecJSON:       patchedJSON,
 			RepoFilePath:          repoFilePath,
-			ApproverRole:          role,
+			ApproverRole:          effectiveRole,
 			AuditReason:           body.Comment,
 			BaseBranch:            ghCfg.BaseBranch,
 			EvidenceArtifactPaths: crops,
@@ -632,7 +819,7 @@ func (s *Server) handleSpecsGet(w http.ResponseWriter, r *http.Request) {
 	writeJSONResponse(w, http.StatusOK, map[string]any{"specs": files})
 }
 
-func (s *Server) handleSpecsPut(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSpecsPut(w http.ResponseWriter, r *http.Request, ident cloud.TenantIdentity) {
 	var body struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
@@ -663,6 +850,9 @@ func (s *Server) handleSpecsPut(w http.ResponseWriter, r *http.Request) {
 			"error":     verrs[0].Error(),
 			"errors":    verrs,
 		})
+		return
+	}
+	if !s.studioRecordAudit(r.Context(), w, ident, "TEST_MUTATION", "spec", body.Path, "ALLOWED", "", map[string]any{"testId": parsed.ID}) {
 		return
 	}
 
@@ -1165,14 +1355,28 @@ func findFailingStep(res runner.RunResult) string {
 	return ""
 }
 
-func (s *Server) handleAnalyticsTrends(w http.ResponseWriter, r *http.Request) {
-	store := cloud.NewMemoryStore(triage.DefaultFlakeWindow)
-	suiteID := strings.TrimSpace(r.URL.Query().Get("suiteId"))
-	if suiteID == "" {
-		suiteID = "local-workspace"
+func (s *Server) handleAnalyticsTrends(w http.ResponseWriter, r *http.Request, ident cloud.TenantIdentity) {
+	store := s.buildCloudAnalyticsStore(r.Context())
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	analyticsIdent := cloud.TenantIdentity{
+		TenantID: firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local"),
+		Role:     firstNonEmptyStr(ident.Role, cloud.RoleAdmin),
+		Actor:    firstNonEmptyStr(ident.Actor, "local-studio"),
 	}
-	_, _ = store.UpsertSuite(r.Context(), cloud.SuiteRecord{
-		TenantID: "local",
+	rep, err := cloud.ComputeTrendAnalytics(r.Context(), store, analyticsIdent, r.URL.Query().Get("suiteId"), days, time.Now().UTC())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "ASY-STUDIO-ERR", err.Error())
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, rep)
+}
+
+func (s *Server) buildCloudAnalyticsStore(ctx context.Context) *cloud.MemoryStore {
+	store := cloud.NewMemoryStore(triage.DefaultFlakeWindow)
+	tenantID := firstNonEmptyStr(s.cfg.DefaultTenantID, "local")
+	suiteID := "local-workspace"
+	_, _ = store.UpsertSuite(ctx, cloud.SuiteRecord{
+		TenantID: tenantID,
 		SuiteID:  suiteID,
 		Name:     firstNonEmptyStr(s.cfg.EnvName, "Local Workspace"),
 		Env:      s.cfg.EnvName,
@@ -1188,8 +1392,8 @@ func (s *Server) handleAnalyticsTrends(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			ts = time.Now().UTC()
 		}
-		_, _, _ = store.RecordRun(r.Context(), cloud.RunRecord{
-			TenantID:   "local",
+		_, _, _ = store.RecordRun(ctx, cloud.RunRecord{
+			TenantID:   tenantID,
 			RunID:      rec.RunID,
 			SuiteID:    suiteID,
 			TestID:     rec.TestID,
@@ -1204,6 +1408,36 @@ func (s *Server) handleAnalyticsTrends(w http.ResponseWriter, r *http.Request) {
 			RecordedAt: ts,
 		})
 	}
+	for _, item := range s.approval {
+		if item == nil || item.Draft.Proposal == nil {
+			continue
+		}
+		role := ""
+		actor := ""
+		reason := ""
+		if item.Draft.Approval != nil {
+			role = item.Draft.Approval.ApprovedByRole
+			reason = item.Draft.Approval.AuditReason
+		}
+		reqLead := item.Draft.Proposal.RequiresLeadApproval || item.Draft.Proposal.PatchType == heal.PatchExpectationChange
+		if item.Draft.Risk != nil && (item.Draft.Risk.RequiresLeadApproval || item.Draft.Risk.EffectivePatchType == heal.PatchExpectationChange) {
+			reqLead = true
+		}
+		_, _ = store.UpsertApproval(ctx, cloud.ApprovalRecord{
+			TenantID:             tenantID,
+			ApprovalID:           item.ID,
+			RunID:                item.RunID,
+			TestID:               item.TestID,
+			SpecFile:             item.Draft.SpecFile,
+			PatchType:            item.Draft.Proposal.PatchType,
+			RequiresLeadApproval: reqLead,
+			Status:               item.Draft.Status,
+			ApprovedByRole:       role,
+			ApprovedByActor:      actor,
+			AuditReason:          reason,
+			Draft:                item.Draft,
+		})
+	}
 	s.mu.RUnlock()
 
 	var acFiles []string
@@ -1213,14 +1447,14 @@ func (s *Server) handleAnalyticsTrends(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	eng := coverage.NewEngine(s.cfg.CoverageRouter)
-	if mat, cErr := eng.Compute(r.Context(), coverage.Options{
+	if mat, cErr := eng.Compute(ctx, coverage.Options{
 		SpecDir:        s.cfg.WorkDir,
 		ACFiles:        acFiles,
 		FlakeStorePath: s.cfg.FlakeStorePath,
 	}); cErr == nil {
 		for _, ent := range mat.Entries {
-			_, _ = store.UpsertAcceptanceCriterion(r.Context(), cloud.AcceptanceCriterionRecord{
-				TenantID: "local",
+			_, _ = store.UpsertAcceptanceCriterion(ctx, cloud.AcceptanceCriterionRecord{
+				TenantID: tenantID,
 				ACID:     ent.ACID,
 				SuiteID:  suiteID,
 				Title:    ent.Text,
@@ -1228,16 +1462,109 @@ func (s *Server) handleAnalyticsTrends(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
+	return store
+}
 
-	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
-	rep, err := cloud.ComputeTrendAnalytics(r.Context(), store, cloud.TenantIdentity{
-		TenantID: "local",
-		Role:     cloud.RoleAdmin,
-		Actor:    "local-studio",
-	}, r.URL.Query().Get("suiteId"), days, time.Now().UTC())
+func (s *Server) handleLeadQueue(w http.ResponseWriter, _ *http.Request, ident cloud.TenantIdentity) {
+	s.syncApprovalsFromEvidenceDir()
+	tenantID := firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local")
+	var records []cloud.ApprovalRecord
+	s.mu.RLock()
+	for _, item := range s.approval {
+		if item == nil || item.Draft.Proposal == nil {
+			continue
+		}
+		reqLead := item.Draft.Proposal.RequiresLeadApproval || item.Draft.Proposal.PatchType == heal.PatchExpectationChange
+		if item.Draft.Risk != nil && (item.Draft.Risk.RequiresLeadApproval || item.Draft.Risk.EffectivePatchType == heal.PatchExpectationChange) {
+			reqLead = true
+		}
+		records = append(records, cloud.ApprovalRecord{
+			TenantID:             tenantID,
+			ApprovalID:           item.ID,
+			RunID:                item.RunID,
+			TestID:               item.TestID,
+			SpecFile:             item.Draft.SpecFile,
+			PatchType:            item.Draft.Proposal.PatchType,
+			RequiresLeadApproval: reqLead,
+			Status:               item.Draft.Status,
+			Draft:                item.Draft,
+		})
+	}
+	s.mu.RUnlock()
+	queue := s.escalation.BuildQueue(tenantID, records)
+	writeJSONResponse(w, http.StatusOK, map[string]any{"leadQueue": queue, "count": len(queue)})
+}
+
+func (s *Server) handleEscalateApproval(w http.ResponseWriter, r *http.Request, ident cloud.TenantIdentity) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/approvals/")
+	approvalID := strings.TrimSpace(strings.TrimSuffix(trimmed, "/escalate"))
+	item := s.lookupApproval(approvalID)
+	if item == nil || item.Draft.Proposal == nil {
+		writeJSONError(w, http.StatusNotFound, "ASY-STUDIO-NOT_FOUND", "approval proposal not found")
+		return
+	}
+	var body struct {
+		Reason          string `json:"reason"`
+		SlackWebhookURL string `json:"slackWebhookUrl,omitempty"`
+		TeamsWebhookURL string `json:"teamsWebhookUrl,omitempty"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&body)
+	}
+	if !s.studioRecordAudit(r.Context(), w, ident, "APPROVAL_ESCALATED", "approval", approvalID, "ALLOWED", "", map[string]any{"reason": body.Reason}) {
+		return
+	}
+	tenantID := firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local")
+	var override *cloud.EscalationWebhookConfig
+	if body.SlackWebhookURL != "" || body.TeamsWebhookURL != "" {
+		override = &cloud.EscalationWebhookConfig{
+			SlackWebhookURL: body.SlackWebhookURL,
+			TeamsWebhookURL: body.TeamsWebhookURL,
+		}
+	}
+	esc := s.escalation.TrackAndNotify(r.Context(), tenantID, cloud.ApprovalRecord{
+		TenantID:             tenantID,
+		ApprovalID:           item.ID,
+		RunID:                item.RunID,
+		TestID:               item.TestID,
+		SpecFile:             item.Draft.SpecFile,
+		PatchType:            item.Draft.Proposal.PatchType,
+		RequiresLeadApproval: true,
+		Status:               item.Draft.Status,
+		Draft:                item.Draft,
+	}, firstNonEmptyStr(ident.Actor, ident.Role, "studio-user"), body.Reason, override)
+	writeJSONResponse(w, http.StatusOK, map[string]any{"escalated": true, "escalation": esc})
+}
+
+func (s *Server) handleReleaseSignOff(w http.ResponseWriter, r *http.Request, ident cloud.TenantIdentity) {
+	var req cloud.ReleaseSignOffRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "ASY-STUDIO-BAD_REQ", "invalid Release Sign-Off request JSON")
+		return
+	}
+	store := s.buildCloudAnalyticsStore(r.Context())
+	signIdent := ident
+	signIdent.TenantID = firstNonEmptyStr(ident.TenantID, s.cfg.DefaultTenantID, "local")
+	pack, err := s.signOff.GeneratePack(r.Context(), store, s.audit, signIdent, req)
 	if err != nil {
+		var ce *cloud.CloudError
+		if errors.As(err, &ce) {
+			writeJSONError(w, ce.HTTPStatus, ce.Code, ce.Message)
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "ASY-STUDIO-ERR", err.Error())
 		return
 	}
-	writeJSONResponse(w, http.StatusOK, rep)
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "pdf") {
+		pdfBytes := cloud.RenderReleaseSignOffPDF(pack)
+		w.Header().Set("Content-Type", "application/pdf")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="assay-signoff-%s.pdf"`, strings.ReplaceAll(pack.ReleaseTag, " ", "_")))
+		w.Header().Set("X-Assay-Signoff-Id", pack.SignOffID)
+		w.Header().Set("X-Assay-Signoff-SHA256", pack.ContentSHA256)
+		w.Header().Set("X-Assay-Signoff-Signature", pack.Signature.SignatureB64)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pdfBytes)
+		return
+	}
+	writeJSONResponse(w, http.StatusOK, pack)
 }

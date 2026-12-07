@@ -9,7 +9,9 @@ export interface ErrorCatalogEntry {
     | 'Triage & Self-Heal'
     | 'Generation & Coverage'
     | 'Integrations & HTTP'
-    | 'Studio Gateway';
+    | 'Studio Gateway'
+    | 'Enterprise Governance'
+    | 'Enterprise SSO & RBAC';
   title: string;
   explanation: string;
   nextAction: string;
@@ -384,6 +386,51 @@ export const ASY_ERROR_CATALOG: Record<string, ErrorCatalogEntry> = {
       'The Studio loopback proxy could not connect to the upstream agent-browser viewport stream.',
     nextAction:
       'Ensure the upstream browser session is running, or use auto-reconnect once the browser worker restarts.',
+  },
+  'ASY-AUD-001': {
+    code: 'ASY-AUD-001',
+    category: 'Enterprise Governance',
+    title: 'Strict compliance audit sink unreachable',
+    explanation:
+      'Assay is running in strict compliance mode (SRS-027) and rejected this mutation because the append-only WORM audit sink could not record the event.',
+    nextAction:
+      'Restore connectivity or disk permissions for the Audit Log sink, then verify chain integrity with assay cloud audit-verify.',
+  },
+  'ASY-AUTH-CERT_EXPIRED': {
+    code: 'ASY-AUTH-CERT_EXPIRED',
+    category: 'Enterprise SSO & RBAC',
+    title: 'Identity Provider X.509 certificate expired or not yet valid',
+    explanation:
+      'Assay failed closed because the SAML 2.0 or OIDC Identity Provider certificate fell outside its validity window (SRS-026).',
+    nextAction:
+      'Upload the rotated IdP certificate metadata in Enterprise SSO settings.',
+  },
+  'ASY-AUTH-SSO_INVALID': {
+    code: 'ASY-AUTH-SSO_INVALID',
+    category: 'Enterprise SSO & RBAC',
+    title: 'Invalid SAML assertion or OIDC ID token signature',
+    explanation:
+      'SSO login failed closed due to a signature, issuer, audience, or XML structural validation failure.',
+    nextAction:
+      'Check the IdP EntityID, Audience URI, and signing certificate fingerprint.',
+  },
+  'ASY-AUTH-SCOPE_DENIED': {
+    code: 'ASY-AUTH-SCOPE_DENIED',
+    category: 'Enterprise SSO & RBAC',
+    title: 'Token missing required CLI/API scope',
+    explanation:
+      'The authenticated token does not include the granular scope required by this endpoint.',
+    nextAction:
+      'Request an Org Admin to issue a token carrying the required scope.',
+  },
+  'ASY-CLOUD-FORBIDDEN': {
+    code: 'ASY-CLOUD-FORBIDDEN',
+    category: 'Enterprise SSO & RBAC',
+    title: 'Read-only Viewer seat or insufficient RBAC permissions',
+    explanation:
+      'Free Viewer/PM seats are strictly read-only and cannot modify specs, trigger runs, approve patches, or export sign-off packs.',
+    nextAction:
+      'Ask an Org Admin or SCIM group administrator to grant Author, Lead, or Admin access.',
   },
 };
 

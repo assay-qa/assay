@@ -6,9 +6,32 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// FlakeStore abstracts rolling flake history persistence (JSON file or indexed SQLite store).
+type FlakeStore interface {
+	RecordRun(obs RunObservation) (FlakeRecord, error)
+	GetRecord(testID string) (FlakeRecord, bool, error)
+	IsQuarantined(testID string) (bool, error)
+	ListRecords() ([]FlakeRecord, error)
+}
+
+// IsSQLiteStorePath returns true when path uses a SQLite database file extension (.db, .sqlite, .sqlite3).
+func IsSQLiteStorePath(path string) bool {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(path)))
+	return ext == ".db" || ext == ".sqlite" || ext == ".sqlite3"
+}
+
+// OpenFlakeStore opens either a SQLiteHistoryStore (.db/.sqlite/.sqlite3) or FileFlakeStore (.json).
+func OpenFlakeStore(path string, window int) (FlakeStore, error) {
+	if IsSQLiteStorePath(path) {
+		return NewSQLiteHistoryStore(path, window)
+	}
+	return NewFileFlakeStore(path, window), nil
+}
 
 // RunObservation records one completed (non-aborted) execution for rolling flake scoring.
 type RunObservation struct {
@@ -118,6 +141,57 @@ func (s *FileFlakeStore) RecordRun(obs RunObservation) (FlakeRecord, error) {
 		return FlakeRecord{}, err
 	}
 	return rec, nil
+}
+
+func computeFlakeRecord(testID string, history []RunObservation, window int, now time.Time) FlakeRecord {
+	if window <= 1 {
+		window = DefaultFlakeWindow
+	}
+	if len(history) > window {
+		history = history[len(history)-window:]
+	} else {
+		copied := make([]RunObservation, len(history))
+		copy(copied, history)
+		history = copied
+	}
+
+	flips := 0
+	flakyPasses := 0
+	for i, item := range history {
+		if i > 0 && item.Passed != history[i-1].Passed {
+			flips++
+		}
+		if item.Passed && (item.FlakyPass || item.RetriesUsed > 0) {
+			flakyPasses++
+		}
+	}
+
+	consecutiveFlaky := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		item := history[i]
+		if item.Passed && (item.FlakyPass || item.RetriesUsed > 0) {
+			consecutiveFlaky++
+		} else {
+			break
+		}
+	}
+
+	score := ComputeFlakeScore(flips, flakyPasses, window)
+	status := ClassifyFlakeStatus(score, consecutiveFlaky)
+
+	return FlakeRecord{
+		TestID:                 testID,
+		WindowSize:             window,
+		TotalRuns:              len(history),
+		Flips:                  flips,
+		FlakyPasses:            flakyPasses,
+		ConsecutiveFlakyPasses: consecutiveFlaky,
+		FlakeScore:             score,
+		Status:                 status,
+		Quarantined:            status == StatusQuarantined,
+		UpdatedAt:              now.UTC(),
+		History:                history,
+	}
 }
 
 // GetRecord returns the stored FlakeRecord for testID, if any.

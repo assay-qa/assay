@@ -50,7 +50,10 @@ type Dependencies struct {
 	CoveragePush        func(ctx context.Context, matrix coverage.Matrix, provider string) integrations.CoveragePushReport
 	BugHTTPClient       *http.Client
 	SlackHTTPClient     *http.Client
+	TeamsHTTPClient     *http.Client
 	TelemetryHTTPClient *http.Client
+	FigmaHTTPClient     *http.Client
+	GitHubHTTPClient    *http.Client
 	SnapshotSource      generate.SnapshotSource
 }
 

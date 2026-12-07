@@ -21,6 +21,8 @@ const (
 	defaultVideoFramerate        = 15
 	defaultFFmpegBinary          = "ffmpeg"
 	defaultTraceAlignToleranceMS = 250.0
+	defaultX11VideoSize          = "1280x720"
+	defaultMaskColor             = "black"
 )
 
 // VideoProcess abstracts an active external video recorder process for unit testing and OS portability.
@@ -40,6 +42,9 @@ type DesktopVideoConfig struct {
 	ScreenIndex  int
 	Framerate    int
 	Display      string
+	VideoSize    string
+	SecretBoxes  []Box
+	MaskColor    string
 	FFmpegBinary string
 	GOOS         string
 	LookPath     func(file string) (string, error)
@@ -49,15 +54,16 @@ type DesktopVideoConfig struct {
 
 // DesktopVideoMetadata describes the recorded desktop video stream and its PTS0 clock anchor.
 type DesktopVideoMetadata struct {
-	Available    bool    `json:"available"`
-	Warning      string  `json:"warning,omitempty"`
-	Path         string  `json:"path,omitempty"`
-	Codec        string  `json:"codec,omitempty"`
-	Framerate    int     `json:"framerate,omitempty"`
-	SpawnEpochMS float64 `json:"spawnEpochMs,omitempty"`
-	PTS0EpochMS  float64 `json:"pts0EpochMs,omitempty"`
-	StopEpochMS  float64 `json:"stopEpochMs,omitempty"`
-	DurationMS   float64 `json:"durationMs,omitempty"`
+	Available        bool    `json:"available"`
+	Warning          string  `json:"warning,omitempty"`
+	Path             string  `json:"path,omitempty"`
+	Codec            string  `json:"codec,omitempty"`
+	Framerate        int     `json:"framerate,omitempty"`
+	MaskedBoxesCount int     `json:"maskedBoxesCount,omitempty"`
+	SpawnEpochMS     float64 `json:"spawnEpochMs,omitempty"`
+	PTS0EpochMS      float64 `json:"pts0EpochMs,omitempty"`
+	StopEpochMS      float64 `json:"stopEpochMs,omitempty"`
+	DurationMS       float64 `json:"durationMs,omitempty"`
 }
 
 // DesktopEvidenceSnapshot bundles ADR-010 desktop trace events, video-aligned offsets, and video metadata.
@@ -78,6 +84,7 @@ type DesktopVideoRecorder struct {
 	lastOutUS    int64
 	drainDone    chan struct{}
 	active       bool
+	secretBoxes  []Box
 }
 
 // NewDesktopVideoRecorder constructs a DesktopVideoRecorder with OS defaults and graceful optional ffmpeg handling.
@@ -100,10 +107,117 @@ func NewDesktopVideoRecorder(cfg DesktopVideoConfig) *DesktopVideoRecorder {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &DesktopVideoRecorder{cfg: cfg}
+	return &DesktopVideoRecorder{
+		cfg:         cfg,
+		secretBoxes: append([]Box(nil), cfg.SecretBoxes...),
+	}
 }
 
-// BuildFFmpegArgs constructs platform-appropriate ffmpeg arguments for external desktop recording (ADR-010).
+// AddSecretBox registers a secret bounding box to redact via ffmpeg drawbox filters (UNV-03).
+func (r *DesktopVideoRecorder) AddSecretBox(box Box) {
+	if box.Width <= 0 || box.Height <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, existing := range r.secretBoxes {
+		if existing == box {
+			return
+		}
+	}
+	r.secretBoxes = append(r.secretBoxes, box)
+}
+
+// BuildDrawboxFilter builds a chained ffmpeg drawbox filter string obscuring every secret box.
+func BuildDrawboxFilter(boxes []Box, color string) string {
+	c := strings.TrimSpace(color)
+	if c == "" {
+		c = defaultMaskColor
+	}
+	parts := make([]string, 0, len(boxes))
+	for _, b := range boxes {
+		if b.Width <= 0 || b.Height <= 0 {
+			continue
+		}
+		x := int(math.Max(0, math.Round(b.X)))
+		y := int(math.Max(0, math.Round(b.Y)))
+		w := int(math.Max(1, math.Round(b.Width)))
+		h := int(math.Max(1, math.Round(b.Height)))
+		parts = append(parts, fmt.Sprintf("drawbox=x=%d:y=%d:w=%d:h=%d:color=%s@1.0:t=fill", x, y, w, h, c))
+	}
+	return strings.Join(parts, ",")
+}
+
+func videoCodecForPath(outPath string) string {
+	if strings.EqualFold(filepath.Ext(strings.TrimSpace(outPath)), ".mp4") {
+		return "h264"
+	}
+	return "vp8"
+}
+
+func appendEncoderArgs(args []string, outPath string) []string {
+	if strings.EqualFold(filepath.Ext(strings.TrimSpace(outPath)), ".mp4") {
+		return append(args,
+			"-c:v", "libx264",
+			"-preset", "ultrafast",
+			"-pix_fmt", "yuv420p",
+			"-movflags", "+faststart",
+			outPath,
+		)
+	}
+	return append(args,
+		"-c:v", "libvpx",
+		"-lag-in-frames", "0",
+		"-auto-alt-ref", "0",
+		"-b:v", "1M",
+		"-deadline", "realtime",
+		"-cpu-used", "8",
+		outPath,
+	)
+}
+
+// MaskVideoSecretBoxes re-encodes inputPath into outputPath with opaque drawbox masking over boxes.
+func MaskVideoSecretBoxes(ctx context.Context, ffmpegBin, inputPath, outputPath string, boxes []Box, color string) error {
+	vf := BuildDrawboxFilter(boxes, color)
+	if vf == "" {
+		return nil
+	}
+	bin := strings.TrimSpace(ffmpegBin)
+	if bin == "" {
+		bin = defaultFFmpegBinary
+	}
+
+	dest := outputPath
+	inPlace := filepath.Clean(inputPath) == filepath.Clean(outputPath)
+	if inPlace {
+		ext := filepath.Ext(outputPath)
+		base := strings.TrimSuffix(outputPath, ext)
+		dest = base + ".masked" + ext
+	}
+
+	args := []string{
+		"-y",
+		"-loglevel", "error",
+		"-i", inputPath,
+		"-vf", vf,
+	}
+	args = appendEncoderArgs(args, dest)
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.Remove(dest)
+		return fmt.Errorf("ffmpeg drawbox mask: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if inPlace {
+		if err := os.Rename(dest, outputPath); err != nil {
+			_ = os.Remove(dest)
+			return fmt.Errorf("replace video after drawbox masking: %w", err)
+		}
+	}
+	return nil
+}
+
+// BuildFFmpegArgs constructs platform-appropriate ffmpeg arguments for external desktop recording (ADR-010, UNV-03).
 func BuildFFmpegArgs(cfg DesktopVideoConfig) []string {
 	fps := cfg.Framerate
 	if fps <= 0 {
@@ -143,8 +257,16 @@ func BuildFFmpegArgs(cfg DesktopVideoConfig) []string {
 		if disp == "" {
 			disp = ":99.0"
 		}
+		vsize := strings.TrimSpace(cfg.VideoSize)
+		if vsize == "" {
+			vsize = strings.TrimSpace(os.Getenv("ASSAY_XVFB_SIZE"))
+		}
+		if vsize == "" {
+			vsize = defaultX11VideoSize
+		}
 		args = append(args,
 			"-f", "x11grab",
+			"-video_size", vsize,
 			"-framerate", strconv.Itoa(fps),
 			"-i", disp,
 		)
@@ -155,17 +277,14 @@ func BuildFFmpegArgs(cfg DesktopVideoConfig) []string {
 		outPath = "desktop-video.webm"
 	}
 
-	args = append(args,
-		"-vf", fmt.Sprintf("fps=%d,scale=1280:-2", fps),
-		"-c:v", "libvpx",
-		"-lag-in-frames", "0",
-		"-auto-alt-ref", "0",
-		"-b:v", "1M",
-		"-deadline", "realtime",
-		"-cpu-used", "8",
-		outPath,
-	)
-	return args
+	vfParts := []string{fmt.Sprintf("fps=%d", fps)}
+	if db := BuildDrawboxFilter(cfg.SecretBoxes, cfg.MaskColor); db != "" {
+		vfParts = append(vfParts, db)
+	}
+	vfParts = append(vfParts, "scale=1280:-2")
+
+	args = append(args, "-vf", strings.Join(vfParts, ","))
+	return appendEncoderArgs(args, outPath)
 }
 
 // Start begins optional ffmpeg desktop video capture, returning Available=false and nil error if ffmpeg is absent.
@@ -215,12 +334,13 @@ func (r *DesktopVideoRecorder) Start(ctx context.Context) (DesktopVideoMetadata,
 	}
 
 	return DesktopVideoMetadata{
-		Available:    true,
-		Path:         cfg.OutputPath,
-		Codec:        "vp8",
-		Framerate:    cfg.Framerate,
-		SpawnEpochMS: round2(spawnMS),
-		PTS0EpochMS:  round2(spawnMS),
+		Available:        true,
+		Path:             cfg.OutputPath,
+		Codec:            videoCodecForPath(cfg.OutputPath),
+		Framerate:        cfg.Framerate,
+		MaskedBoxesCount: len(cfg.SecretBoxes),
+		SpawnEpochMS:     round2(spawnMS),
+		PTS0EpochMS:      round2(spawnMS),
 	}, nil
 }
 
@@ -236,6 +356,7 @@ func (r *DesktopVideoRecorder) Stop(ctx context.Context) (DesktopVideoMetadata, 
 	cfg := r.cfg
 	spawnMS := r.spawnEpochMS
 	drainDone := r.drainDone
+	boxes := append([]Box(nil), r.secretBoxes...)
 	r.active = false
 	r.proc = nil
 	r.pipe = nil
@@ -292,15 +413,27 @@ func (r *DesktopVideoRecorder) Stop(ctx context.Context) (DesktopVideoMetadata, 
 		pts0 = progPTS0
 	}
 
+	maskedCount := len(cfg.SecretBoxes)
+	if len(boxes) > len(cfg.SecretBoxes) && strings.TrimSpace(cfg.OutputPath) != "" {
+		if info, err := os.Stat(cfg.OutputPath); err == nil && !info.IsDir() && info.Size() > 0 {
+			if resolved, lErr := cfg.LookPath(cfg.FFmpegBinary); lErr == nil && strings.TrimSpace(resolved) != "" {
+				if mErr := MaskVideoSecretBoxes(ctx, resolved, cfg.OutputPath, cfg.OutputPath, boxes, cfg.MaskColor); mErr == nil {
+					maskedCount = len(boxes)
+				}
+			}
+		}
+	}
+
 	return DesktopVideoMetadata{
-		Available:    true,
-		Path:         cfg.OutputPath,
-		Codec:        "vp8",
-		Framerate:    cfg.Framerate,
-		SpawnEpochMS: round2(spawnMS),
-		PTS0EpochMS:  round2(pts0),
-		StopEpochMS:  round2(stopMS),
-		DurationMS:   round2(durationMS),
+		Available:        true,
+		Path:             cfg.OutputPath,
+		Codec:            videoCodecForPath(cfg.OutputPath),
+		Framerate:        cfg.Framerate,
+		MaskedBoxesCount: maskedCount,
+		SpawnEpochMS:     round2(spawnMS),
+		PTS0EpochMS:      round2(pts0),
+		StopEpochMS:      round2(stopMS),
+		DurationMS:       round2(durationMS),
 	}, nil
 }
 

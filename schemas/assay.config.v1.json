@@ -101,6 +101,31 @@
         "maxTriagePerRun": { "type": "integer", "minimum": 0 },
         "maxTokensPerCall": { "type": "integer", "minimum": 0 }
       }
+    },
+    "integrations": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "figma": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "apiBaseUrl": { "type": "string" },
+            "tokenEnv": { "type": "string" },
+            "scale": { "type": "number", "minimum": 1, "maximum": 4 }
+          }
+        },
+        "github": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "apiBaseUrl": { "type": "string" },
+            "tokenEnv": { "type": "string" },
+            "repo": { "type": "string" },
+            "baseBranch": { "type": "string" }
+          }
+        }
+      }
     }
   },
   "$defs": {

@@ -57,6 +57,8 @@ type Config struct {
 	SnapshotProvider       SnapshotProvider
 	IntegrationsHTTPClient *http.Client
 	TrackerConfig          *integrations.TrackerConfig
+	FigmaConfig            *integrations.FigmaConfig
+	GitHubPRConfig         *integrations.GitHubPRConfig
 	FlakeStorePath         string
 	DefaultACFile          string
 	StaticFS               iofs.FS

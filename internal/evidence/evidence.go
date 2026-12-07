@@ -44,6 +44,7 @@ type DesktopVideoSummary struct {
 	Warning             string  `json:"warning,omitempty"`
 	Codec               string  `json:"codec,omitempty"`
 	Framerate           int     `json:"framerate,omitempty"`
+	MaskedBoxesCount    int     `json:"maskedBoxesCount,omitempty"`
 	SpawnEpochMS        float64 `json:"spawnEpochMs,omitempty"`
 	PTS0EpochMS         float64 `json:"pts0EpochMs,omitempty"`
 	StopEpochMS         float64 `json:"stopEpochMs,omitempty"`

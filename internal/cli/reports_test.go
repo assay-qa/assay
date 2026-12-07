@@ -138,13 +138,76 @@ func TestInitCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("ci_jenkins_generates_valid_pipeline", func(t *testing.T) {
+		dir := t.TempDir()
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"init", "--dir", dir, "--ci", "jenkins", "--json"}, &out, &errBuf, Dependencies{})
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 for --ci jenkins, got %d (stderr=%s)", code, errBuf.String())
+		}
+		var rep InitReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("decode InitReport: %v", err)
+		}
+		if rep.CI != "jenkins" || len(rep.CreatedFiles) != 3 {
+			t.Fatalf("unexpected InitReport: %+v", rep)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "Jenkinsfile"))
+		if err != nil {
+			t.Fatalf("read Jenkinsfile: %v", err)
+		}
+		jf := string(raw)
+		for _, want := range []string{"pipeline {", "ghcr.io/assay-qa/assay-runner:latest", "assay validate", "--history-db .assay/history.db", "status == 3", "junit allowEmptyResults: true"} {
+			if !strings.Contains(jf, want) {
+				t.Fatalf("Jenkinsfile missing %q:\n%s", want, jf)
+			}
+		}
+		// Repeat without --force skips Jenkinsfile cleanly.
+		out.Reset()
+		code = ExecuteWithDeps([]string{"init", "--dir", dir, "--ci", "jenkins", "--json"}, &out, &errBuf, Dependencies{})
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 on repeat jenkins init, got %d", code)
+		}
+		var rep2 InitReport
+		_ = json.Unmarshal(out.Bytes(), &rep2)
+		if len(rep2.CreatedFiles) != 0 || len(rep2.SkippedFiles) != 3 {
+			t.Fatalf("expected 3 skipped files on repeat init, got %+v", rep2)
+		}
+	})
+
+	t.Run("ci_bitbucket_generates_valid_pipeline", func(t *testing.T) {
+		dir := t.TempDir()
+		var out, errBuf bytes.Buffer
+		code := ExecuteWithDeps([]string{"init", "--dir", dir, "--ci", "bitbucket", "--json"}, &out, &errBuf, Dependencies{})
+		if code != ExitOK {
+			t.Fatalf("expected exit 0 for --ci bitbucket, got %d (stderr=%s)", code, errBuf.String())
+		}
+		var rep InitReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("decode InitReport: %v", err)
+		}
+		if rep.CI != "bitbucket" || len(rep.CreatedFiles) != 3 {
+			t.Fatalf("unexpected InitReport: %+v", rep)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "bitbucket-pipelines.yml"))
+		if err != nil {
+			t.Fatalf("read bitbucket-pipelines.yml: %v", err)
+		}
+		bb := string(raw)
+		for _, want := range []string{"pipelines:", "pull-requests:", "ghcr.io/assay-qa/assay-runner:latest", "--history-db .assay/history.db", "\"$code\" -eq 3", "artifacts:"} {
+			if !strings.Contains(bb, want) {
+				t.Fatalf("bitbucket-pipelines.yml missing %q:\n%s", want, bb)
+			}
+		}
+	})
+
 	t.Run("invalid_driver_or_ci_returns_exit_2", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		if code := ExecuteWithDeps([]string{"init", "--dir", t.TempDir(), "--driver", "mobile"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
 			t.Fatalf("expected exit %d, got %d", ExitConfigOrInfra, code)
 		}
 		errBuf.Reset()
-		if code := ExecuteWithDeps([]string{"init", "--dir", t.TempDir(), "--ci", "jenkins"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
+		if code := ExecuteWithDeps([]string{"init", "--dir", t.TempDir(), "--ci", "unknown-ci"}, &out, &errBuf, Dependencies{}); code != ExitConfigOrInfra {
 			t.Fatalf("expected exit %d, got %d", ExitConfigOrInfra, code)
 		}
 	})

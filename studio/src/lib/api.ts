@@ -8,6 +8,7 @@ import type {
   ExploreResponse,
   GenerateRequest,
   GenerateResponse,
+  HealPRResult,
   RunRecord,
   Step,
   TriageOutcome,
@@ -127,11 +128,20 @@ export async function listApprovals(): Promise<{ approvals: ApprovalItem[] }> {
 
 export async function decideApproval(
   approvalId: string,
-  params: { decision: 'APPROVE' | 'REJECT'; role: ApproverRole; comment?: string },
+  params: {
+    decision: 'APPROVE' | 'REJECT';
+    role: ApproverRole;
+    comment?: string;
+    openPr?: boolean;
+    prDryRun?: boolean;
+    repo?: string;
+    baseBranch?: string;
+  },
 ): Promise<{
   applied: boolean;
   decision: string;
   approval: ApprovalItem;
+  pr?: HealPRResult;
   errorCode?: string;
   error?: string;
 }> {

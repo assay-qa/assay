@@ -13,6 +13,7 @@ import (
 
 	"github.com/assay-qa/assay/internal/driver"
 	"github.com/assay-qa/assay/internal/explore"
+	"github.com/assay-qa/assay/internal/integrations"
 	"github.com/assay-qa/assay/internal/model"
 	"github.com/assay-qa/assay/internal/runner"
 	"github.com/assay-qa/assay/internal/studio"
@@ -44,14 +45,23 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		return ExitConfigOrInfra
 	}
 
+	var loadedCfg *model.Config
 	var sharedRouter *model.RoleRouter
-	if strings.TrimSpace(*configPath) != "" && (deps.TriageRouter == nil || deps.HealRouter == nil || deps.GenerateRouter == nil || deps.ExploreRouter == nil || deps.CoverageRouter == nil) {
-		built, err := buildRouterFromConfigPath(*configPath)
-		if err != nil {
-			fmt.Fprintf(stderr, "studio: %v\n", err)
+	if strings.TrimSpace(*configPath) != "" {
+		cfg, cfgErr := model.LoadConfig(strings.TrimSpace(*configPath))
+		if cfgErr != nil {
+			fmt.Fprintf(stderr, "studio: %v\n", cfgErr)
 			return ExitConfigOrInfra
 		}
-		sharedRouter = built
+		loadedCfg = cfg
+		if deps.TriageRouter == nil || deps.HealRouter == nil || deps.GenerateRouter == nil || deps.ExploreRouter == nil || deps.CoverageRouter == nil {
+			built, err := model.BuildRouterFromConfig(cfg)
+			if err != nil {
+				fmt.Fprintf(stderr, "studio: %v\n", err)
+				return ExitConfigOrInfra
+			}
+			sharedRouter = built
+		}
 	}
 	triageRouter := deps.TriageRouter
 	if triageRouter == nil {
@@ -98,6 +108,17 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		}
 	}
 
+	figmaCfg := integrations.LoadFigmaConfigFromEnv("")
+	ghCfg := integrations.LoadGitHubPRConfigFromEnv(strings.TrimSpace(*workDir), "")
+	if loadedCfg != nil && loadedCfg.Integrations != nil {
+		figmaCfg = integrations.MergeFigmaIntegration(figmaCfg, loadedCfg.Integrations.Figma)
+		ghCfg = integrations.MergeGitHubIntegration(ghCfg, loadedCfg.Integrations.GitHub)
+	}
+	intClient := deps.GitHubHTTPClient
+	if intClient == nil {
+		intClient = deps.FigmaHTTPClient
+	}
+
 	srv, err := studio.NewServer(studio.Config{
 		Port:                   *port,
 		WorkDir:                strings.TrimSpace(*workDir),
@@ -114,6 +135,9 @@ func runStudio(args []string, stdout, stderr io.Writer, deps Dependencies) int {
 		GenerateSnapshotSource: deps.SnapshotSource,
 		ExploreDriverFactory:   exploreDriverFactory,
 		SnapshotProvider:       snapProv,
+		IntegrationsHTTPClient: intClient,
+		FigmaConfig:            &figmaCfg,
+		GitHubPRConfig:         &ghCfg,
 		DefaultACFile:          strings.TrimSpace(*acFile),
 		StaticFS:               studioassets.DistFS(),
 	})

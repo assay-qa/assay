@@ -116,15 +116,36 @@ func WithHeaded(headed bool) BrowserOption {
 	}
 }
 
+// WithBrowserTransport attaches an optional fast polling transport (e.g. MCP stdio) with CLI fallback.
+func WithBrowserTransport(t BrowserPollTransport) BrowserOption {
+	return func(b *BrowserDriver) {
+		b.pollTransport = t
+		b.ownsTransport = false
+	}
+}
+
+// WithBrowserMCPStdio enables optional `agent-browser mcp` stdio polling for read-only probes.
+func WithBrowserMCPStdio(enabled bool) BrowserOption {
+	return func(b *BrowserDriver) {
+		b.enableMCP = enabled
+	}
+}
+
 // BrowserDriver wraps `agent-browser --json --session <id>` (TSD-MOD-03).
 type BrowserDriver struct {
-	mu              sync.RWMutex
-	binary          string
-	runner          CommandRunner
-	sessionID       string
-	cfg             SessionConfig
-	abortedPatterns []string
-	authResolution  AuthResolution
+	mu                sync.RWMutex
+	binary            string
+	runner            CommandRunner
+	sessionID         string
+	cfg               SessionConfig
+	abortedPatterns   []string
+	authResolution    AuthResolution
+	pollTransport     BrowserPollTransport
+	enableMCP         bool
+	ownsTransport     bool
+	fastHits          int64
+	cliFallbacks      int64
+	lastFallbackError string
 }
 
 // NewBrowserDriver constructs a BrowserDriver with safe defaults.
@@ -142,7 +163,55 @@ func NewBrowserDriver(opts ...BrowserOption) *BrowserDriver {
 			opt(b)
 		}
 	}
+	if b.pollTransport == nil && b.enableMCP {
+		b.pollTransport = NewMCPStdioTransport(b.binary)
+		b.ownsTransport = true
+	}
 	return b
+}
+
+// TransportStats returns fast-path MCP hit and CLI fallback telemetry (SRS-008).
+func (b *BrowserDriver) TransportStats() TransportStats {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	name := "cli"
+	if b.pollTransport != nil {
+		name = b.pollTransport.Name()
+	}
+	return TransportStats{
+		Transport:         name,
+		FastHits:          b.fastHits,
+		CLIFallbacks:      b.cliFallbacks,
+		LastFallbackError: b.lastFallbackError,
+	}
+}
+
+func (b *BrowserDriver) tryMCPPoll(ctx context.Context, tool string, params map[string]any, timeout time.Duration) (map[string]any, bool) {
+	b.mu.RLock()
+	tr := b.pollTransport
+	sid := b.sessionID
+	b.mu.RUnlock()
+	if tr == nil {
+		return nil, false
+	}
+	pollCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		pollCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	data, err := tr.Call(pollCtx, sid, tool, params)
+	if err != nil {
+		b.mu.Lock()
+		b.cliFallbacks++
+		b.lastFallbackError = err.Error()
+		b.mu.Unlock()
+		return nil, false
+	}
+	b.mu.Lock()
+	b.fastHits++
+	b.mu.Unlock()
+	return data, true
 }
 
 // Target identifies this driver as the web adapter.
@@ -335,6 +404,14 @@ func (b *BrowserDriver) CloseSession(ctx context.Context, sessionID string) erro
 	b.sessionID = sessionID
 	b.mu.Unlock()
 
+	b.mu.RLock()
+	tr := b.pollTransport
+	ownsTr := b.ownsTransport
+	b.mu.RUnlock()
+	if ownsTr && tr != nil {
+		_ = tr.Close()
+	}
+
 	closeCtx, cancel := context.WithTimeout(ctx, defaultCloseTimeout)
 	defer cancel()
 
@@ -353,6 +430,17 @@ func (b *BrowserDriver) Snapshot(ctx context.Context) (string, error) {
 	b.mu.RLock()
 	timeout := b.cfg.ProbeTimeout
 	b.mu.RUnlock()
+
+	if data, ok := b.tryMCPPoll(ctx, "browser_snapshot", map[string]any{"interactive": true}, timeout); ok {
+		if snap, okStr := data["snapshot"].(string); okStr && snap != "" {
+			return snap, nil
+		}
+		if len(data) > 0 {
+			if encoded, mErr := json.Marshal(data); mErr == nil {
+				return string(encoded), nil
+			}
+		}
+	}
 
 	res, out, err := b.runCLI(ctx, []string{"snapshot", "-i"}, timeout, nil)
 	if err != nil {
@@ -527,42 +615,54 @@ func (b *BrowserDriver) resolveAndAct(
 	chain := LocatorChain(target)
 	attempts := make([]LocatorAttempt, 0, len(chain))
 
-	// Snapshot interactive refs once so role locators can resolve cleanly without extra `find` waits.
-	snapRes, snapOut, snapErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
 	var snapRefs []SnapshotRef
-	if snapErr == nil && snapRes.ok(snapOut) {
-		snapRefs = parseSnapshotRefs(snapRes.Data)
+	snapLoaded := false
+	ensureSnapshot := func() {
+		if snapLoaded {
+			return
+		}
+		snapLoaded = true
+		if data, okMCP := b.tryMCPPoll(ctx, "browser_snapshot", map[string]any{"interactive": true}, probeTimeout); okMCP {
+			snapRefs = parseSnapshotRefs(data)
+			return
+		}
+		snapRes, snapOut, snapErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
+		if snapErr == nil && snapRes.ok(snapOut) {
+			snapRefs = parseSnapshotRefs(snapRes.Data)
+		}
 	}
 
 	for _, item := range chain {
 		loc := item.Locator
 
 		if cssSel, isCSS := LocatorToCSS(loc); isCSS {
-			cntRes, cntOut, cntErr := b.runCLI(ctx, []string{"get", "count", cssSel}, probeTimeout, nil)
-			if cntErr != nil {
-				return ActionResult{}, cntErr
-			}
-			if cntOut.TimedOut {
-				code, disp := ClassifyDriverError("get", cntOut.ExitCode, cntRes.errorMessage(cntOut), true)
-				attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "probe_timeout", Error: cntRes.errorMessage(cntOut)})
-				return ActionResult{
-					OK:          false,
-					ErrorCode:   code,
-					ErrorMsg:    cntRes.errorMessage(cntOut),
-					Disposition: disp,
-					Attempts:    attempts,
-					DurationMS:  time.Since(started).Milliseconds(),
-				}, nil
-			}
-			count := intFromData(cntRes.Data, "count")
-			if !cntRes.ok(cntOut) || count == 0 {
-				attempts = append(attempts, LocatorAttempt{
-					Label:  item.Label,
-					By:     loc.By,
-					Status: "not_found_count_0",
-					Error:  cntRes.errorMessage(cntOut),
-				})
-				continue
+			if len(chain) > 1 {
+				cntRes, cntOut, cntErr := b.runCLI(ctx, []string{"get", "count", cssSel}, probeTimeout, nil)
+				if cntErr != nil {
+					return ActionResult{}, cntErr
+				}
+				if cntOut.TimedOut {
+					code, disp := ClassifyDriverError("get", cntOut.ExitCode, cntRes.errorMessage(cntOut), true)
+					attempts = append(attempts, LocatorAttempt{Label: item.Label, By: loc.By, Status: "probe_timeout", Error: cntRes.errorMessage(cntOut)})
+					return ActionResult{
+						OK:          false,
+						ErrorCode:   code,
+						ErrorMsg:    cntRes.errorMessage(cntOut),
+						Disposition: disp,
+						Attempts:    attempts,
+						DurationMS:  time.Since(started).Milliseconds(),
+					}, nil
+				}
+				count := intFromData(cntRes.Data, "count")
+				if !cntRes.ok(cntOut) || count == 0 {
+					attempts = append(attempts, LocatorAttempt{
+						Label:  item.Label,
+						By:     loc.By,
+						Status: "not_found_count_0",
+						Error:  cntRes.errorMessage(cntOut),
+					})
+					continue
+				}
 			}
 
 			args, buildErr := buildSelectorActionArgs(action, cssSel, inputVal)
@@ -609,6 +709,7 @@ func (b *BrowserDriver) resolveAndAct(
 		}
 
 		if loc.By == "role" {
+			ensureSnapshot()
 			if ref, ok := matchRoleRef(snapRefs, loc); ok {
 				args, buildErr := buildSelectorActionArgs(action, ref, inputVal)
 				if buildErr == nil {
@@ -700,6 +801,12 @@ func (b *BrowserDriver) CurrentURL(ctx context.Context) (string, error) {
 	timeout := b.cfg.ProbeTimeout
 	b.mu.RUnlock()
 
+	if data, ok := b.tryMCPPoll(ctx, "browser_get_url", nil, timeout); ok {
+		if u, okStr := data["url"].(string); okStr && strings.TrimSpace(u) != "" {
+			return u, nil
+		}
+	}
+
 	res, out, err := b.runCLI(ctx, []string{"get", "url"}, timeout, nil)
 	if err != nil {
 		return "", err
@@ -731,9 +838,24 @@ func (b *BrowserDriver) ElementText(ctx context.Context, target spec.Target) (st
 	probeTimeout := b.cfg.ProbeTimeout
 	b.mu.RUnlock()
 
-	sel, err := b.resolveProbeSelector(ctx, target, probeTimeout)
-	if err != nil {
-		return "", err
+	var sel string
+	chain := LocatorChain(target)
+	if len(chain) == 1 {
+		if cssSel, isCSS := LocatorToCSS(chain[0].Locator); isCSS {
+			sel = cssSel
+		}
+	}
+	if sel == "" {
+		resolved, err := b.resolveProbeSelector(ctx, target, probeTimeout)
+		if err != nil {
+			return "", err
+		}
+		sel = resolved
+	}
+	if data, ok := b.tryMCPPoll(ctx, "browser_get_text", map[string]any{"selector": sel}, probeTimeout); ok {
+		if txt, okStr := data["text"].(string); okStr {
+			return txt, nil
+		}
 	}
 	res, out, err := b.runCLI(ctx, []string{"get", "text", sel}, probeTimeout, nil)
 	if err != nil {
@@ -756,6 +878,11 @@ func (b *BrowserDriver) ElementVisible(ctx context.Context, target spec.Target) 
 	if err != nil {
 		return false, err
 	}
+	if data, ok := b.tryMCPPoll(ctx, "browser_is_visible", map[string]any{"selector": sel}, probeTimeout); ok {
+		if vis, okBool := data["visible"].(bool); okBool {
+			return vis, nil
+		}
+	}
 	res, out, err := b.runCLI(ctx, []string{"is", "visible", sel}, probeTimeout, nil)
 	if err != nil {
 		return false, err
@@ -777,6 +904,11 @@ func (b *BrowserDriver) ElementEnabled(ctx context.Context, target spec.Target) 
 	if err != nil {
 		return false, err
 	}
+	if data, ok := b.tryMCPPoll(ctx, "browser_is_enabled", map[string]any{"selector": sel}, probeTimeout); ok {
+		if enabled, okBool := data["enabled"].(bool); okBool {
+			return enabled, nil
+		}
+	}
 	res, out, err := b.runCLI(ctx, []string{"is", "enabled", sel}, probeTimeout, nil)
 	if err != nil {
 		return false, err
@@ -797,6 +929,11 @@ func (b *BrowserDriver) ElementChecked(ctx context.Context, target spec.Target) 
 	sel, err := b.resolveProbeSelector(ctx, target, probeTimeout)
 	if err != nil {
 		return false, err
+	}
+	if data, ok := b.tryMCPPoll(ctx, "browser_is_checked", map[string]any{"selector": sel}, probeTimeout); ok {
+		if checked, okBool := data["checked"].(bool); okBool {
+			return checked, nil
+		}
 	}
 	res, out, err := b.runCLI(ctx, []string{"is", "checked", sel}, probeTimeout, nil)
 	if err != nil {
@@ -1009,6 +1146,12 @@ func (b *BrowserDriver) resolveProbeSelector(ctx context.Context, target spec.Ta
 	for _, item := range chain {
 		loc := item.Locator
 		if cssSel, ok := LocatorToCSS(loc); ok {
+			if data, okMCP := b.tryMCPPoll(ctx, "browser_get_count", map[string]any{"selector": cssSel}, probeTimeout); okMCP {
+				if intFromData(data, "count") > 0 {
+					return cssSel, nil
+				}
+				continue
+			}
 			cntRes, cntOut, cntErr := b.runCLI(ctx, []string{"get", "count", cssSel}, probeTimeout, nil)
 			if cntErr == nil && cntRes.ok(cntOut) && intFromData(cntRes.Data, "count") > 0 {
 				return cssSel, nil
@@ -1018,9 +1161,13 @@ func (b *BrowserDriver) resolveProbeSelector(ctx context.Context, target spec.Ta
 		if loc.By == "role" {
 			if !snapLoaded {
 				snapLoaded = true
-				sRes, sOut, sErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
-				if sErr == nil && sRes.ok(sOut) {
-					snapRefs = parseSnapshotRefs(sRes.Data)
+				if data, okMCP := b.tryMCPPoll(ctx, "browser_snapshot", map[string]any{"interactive": true}, probeTimeout); okMCP {
+					snapRefs = parseSnapshotRefs(data)
+				} else {
+					sRes, sOut, sErr := b.runCLI(ctx, []string{"snapshot", "-i"}, probeTimeout, nil)
+					if sErr == nil && sRes.ok(sOut) {
+						snapRefs = parseSnapshotRefs(sRes.Data)
+					}
 				}
 			}
 			if ref, ok := matchRoleRef(snapRefs, loc); ok {
@@ -1073,6 +1220,19 @@ func (b *BrowserDriver) ConsoleMessages(ctx context.Context) ([]ConsoleMessage, 
 	timeout := b.cfg.ProbeTimeout
 	b.mu.RUnlock()
 
+	if data, ok := b.tryMCPPoll(ctx, "browser_console", nil, timeout); ok {
+		rawMsgs, has := data["messages"]
+		if !has || rawMsgs == nil {
+			return nil, nil
+		}
+		if encoded, mErr := json.Marshal(rawMsgs); mErr == nil {
+			var msgs []ConsoleMessage
+			if jErr := json.Unmarshal(encoded, &msgs); jErr == nil {
+				return msgs, nil
+			}
+		}
+	}
+
 	res, out, err := b.runCLI(ctx, []string{"console"}, timeout, nil)
 	if err != nil {
 		return nil, err
@@ -1100,6 +1260,19 @@ func (b *BrowserDriver) PageErrors(ctx context.Context) ([]PageError, error) {
 	b.mu.RLock()
 	timeout := b.cfg.ProbeTimeout
 	b.mu.RUnlock()
+
+	if data, ok := b.tryMCPPoll(ctx, "browser_errors", nil, timeout); ok {
+		rawErrs, has := data["errors"]
+		if !has || rawErrs == nil {
+			return nil, nil
+		}
+		if encoded, mErr := json.Marshal(rawErrs); mErr == nil {
+			var errs []PageError
+			if jErr := json.Unmarshal(encoded, &errs); jErr == nil {
+				return errs, nil
+			}
+		}
+	}
 
 	res, out, err := b.runCLI(ctx, []string{"errors"}, timeout, nil)
 	if err != nil {

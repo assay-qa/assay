@@ -520,3 +520,77 @@ export interface CoverageResponse {
   pendingApprovals: number;
   acFile?: string;
 }
+
+export type SeatRole = 'viewer' | 'analyst' | 'lead' | 'admin';
+
+export interface TrendPoint {
+  date: string;
+  totalRuns: number;
+  passedRuns: number;
+  failedRuns: number;
+  passRatePct: number;
+  flakyRuns: number;
+  flakeRatePct: number;
+  llmCostUsd: number;
+  llmCalls: number;
+}
+
+export interface ProjectSummary {
+  suiteId: string;
+  name: string;
+  totalRuns: number;
+  passRatePct: number;
+  quarantinedTests: number;
+}
+
+export interface AnalyticsSummary {
+  windowDays: number;
+  totalRuns: number;
+  overallPassRatePct: number;
+  meanFlakeScore: number;
+  quarantinedTests: number;
+  mttrMinutes: number;
+  totalLlmCostUsd: number;
+  costByRole?: Record<string, number>;
+  costByProvider?: Record<string, number>;
+  acCoveragePct: number;
+  totalAcs: number;
+  coveredAcs: number;
+}
+
+export interface TrendAnalyticsReport {
+  tenantId: string;
+  suiteId?: string;
+  seatRole: SeatRole | string;
+  isFreeViewerSeat: boolean;
+  generatedAtUtc: string;
+  summary: AnalyticsSummary;
+  projects?: ProjectSummary[];
+  dailyTrends: TrendPoint[];
+}
+
+export interface OrgAIUsageSummary {
+  tenantId: string;
+  policy: {
+    tenantId: string;
+    mode: 'managed' | 'byok' | string;
+    monthlySpendCapUsd: number;
+    markupPct: number;
+  };
+  spentUsd: number;
+  remainingUsd: number;
+  capExceeded: boolean;
+  totalTokensIn: number;
+  totalTokensOut: number;
+  markupUsd: number;
+}
+
+export interface CoveragePushJob {
+  jobId: string;
+  tenantId: string;
+  provider: string;
+  status: string;
+  attempts: number;
+  maxRetries: number;
+  lastError?: string;
+}

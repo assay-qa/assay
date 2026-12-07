@@ -11,7 +11,8 @@ import { GenerateWizardView } from '../components/GenerateWizardView';
 import { CoverageDashboardView } from '../components/CoverageDashboardView';
 import { EvidenceTriageView } from '../components/EvidenceTriageView';
 import { HealDiffModal } from '../components/HealDiffModal';
-import type { ApprovalItem, CoverageResponse, RunRecord, TestSpec } from '../types/assay';
+import { TeamDashboardView } from '../components/TeamDashboardView';
+import type { ApprovalItem, CoverageResponse, RunRecord, TestSpec, TrendAnalyticsReport } from '../types/assay';
 
 describe('validateSpec', () => {
   it('accepts valid assay.test.v1 specs and rejects missing plain-English intent', () => {
@@ -1341,5 +1342,93 @@ describe('WCAG 2.1 AA Accessibility Audit (NFR-011)', () => {
     );
     expect((await runAxeAudit(s5.container)).violations).toEqual([]);
     s5.unmount();
+  });
+});
+
+describe('TeamDashboardView (BRD §5, PRD §9)', () => {
+  const sampleReport: TrendAnalyticsReport = {
+    tenantId: 'org-acme',
+    seatRole: 'viewer',
+    isFreeViewerSeat: true,
+    generatedAtUtc: '2026-12-07T16:00:00Z',
+    summary: {
+      windowDays: 90,
+      totalRuns: 12,
+      overallPassRatePct: 91.7,
+      meanFlakeScore: 6.5,
+      quarantinedTests: 1,
+      mttrMinutes: 24.5,
+      totalLlmCostUsd: 0.0125,
+      costByRole: { 'ROLE-05': 0.0085, 'ROLE-06': 0.004 },
+      costByProvider: { bedrock: 0.0125 },
+      acCoveragePct: 87.5,
+      totalAcs: 8,
+      coveredAcs: 7,
+    },
+    projects: [
+      { suiteId: 'suite-web', name: 'Web Storefront', totalRuns: 8, passRatePct: 87.5, quarantinedTests: 1 },
+      { suiteId: 'suite-api', name: 'Checkout API', totalRuns: 4, passRatePct: 100.0, quarantinedTests: 0 },
+    ],
+    dailyTrends: [
+      { date: '2026-12-06', totalRuns: 5, passedRuns: 4, failedRuns: 1, passRatePct: 80.0, flakyRuns: 1, flakeRatePct: 20.0, llmCostUsd: 0.008, llmCalls: 2 },
+      { date: '2026-12-07', totalRuns: 7, passedRuns: 7, failedRuns: 0, passRatePct: 100.0, flakyRuns: 0, flakeRatePct: 0.0, llmCostUsd: 0.0045, llmCalls: 1 },
+    ],
+  };
+
+  it('hides Admin write controls on free Viewer seats while rendering 90-day trends with 0 axe violations', async () => {
+    const view = render(
+      <TeamDashboardView
+        seatRole="viewer"
+        initialReport={sampleReport}
+        onUpdateBudget={vi.fn(async () => undefined)}
+        onTriggerCoverageSync={vi.fn(async () => undefined)}
+      />,
+    );
+
+    expect(screen.getByText(/Viewer \(Free Read-Only Seat\)/)).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: '90-day pass rate trend chart' })).toBeInTheDocument();
+    expect(screen.getByText('91.7%')).toBeInTheDocument();
+    expect(screen.getByText('87.5%')).toBeInTheDocument();
+    expect(screen.getByText(/ROLE-05/)).toBeInTheDocument();
+
+    // Admin write controls MUST NOT render for Viewer seats.
+    expect(screen.queryByRole('button', { name: 'Save Spend Cap' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Push AC Coverage' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Org AI Spend Cap (USD/mo)')).not.toBeInTheDocument();
+
+    expect((await runAxeAudit(view.container)).violations).toEqual([]);
+    view.unmount();
+  });
+
+  it('exposes Admin spend cap & coverage sync controls on Admin seat', async () => {
+    const onUpdateBudget = vi.fn(async () => undefined);
+    const onTriggerCoverageSync = vi.fn(async () => undefined);
+
+    const view = render(
+      <TeamDashboardView
+        seatRole="admin"
+        initialReport={{ ...sampleReport, seatRole: 'admin', isFreeViewerSeat: false }}
+        initialSyncJobs={[
+          { jobId: 'sync_1', tenantId: 'org-acme', provider: 'jira', status: 'RETRYING', attempts: 1, maxRetries: 4 },
+        ]}
+        onUpdateBudget={onUpdateBudget}
+        onTriggerCoverageSync={onTriggerCoverageSync}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText('AI Gateway Mode'), { target: { value: 'managed' } });
+    fireEvent.change(screen.getByLabelText('Org AI Spend Cap (USD/mo)'), { target: { value: '250' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Spend Cap' }));
+    await waitFor(() => {
+      expect(onUpdateBudget).toHaveBeenCalledWith('managed', 250);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Push AC Coverage' }));
+    await waitFor(() => {
+      expect(onTriggerCoverageSync).toHaveBeenCalledTimes(1);
+    });
+
+    expect((await runAxeAudit(view.container)).violations).toEqual([]);
+    view.unmount();
   });
 });

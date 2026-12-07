@@ -21,8 +21,9 @@ import { GenerateWizardView } from './components/GenerateWizardView';
 import { CoverageDashboardView } from './components/CoverageDashboardView';
 import { EvidenceTriageView } from './components/EvidenceTriageView';
 import { HealDiffModal } from './components/HealDiffModal';
+import { TeamDashboardView } from './components/TeamDashboardView';
 
-type ScreenTab = 'workspace' | 'generate' | 'coverage' | 'triage' | 'approvals';
+type ScreenTab = 'workspace' | 'generate' | 'coverage' | 'triage' | 'approvals' | 'team';
 
 const DRAFT_STORAGE_PREFIX = 'assay.studio.draft:';
 
@@ -405,6 +406,14 @@ export function App({ wsFactory }: AppProps = {}) {
             >
               Heal Reviews ({approvals.length})
             </button>
+            <button
+              type="button"
+              aria-pressed={screen === 'team'}
+              aria-current={screen === 'team' ? 'page' : undefined}
+              onClick={() => setScreen('team')}
+            >
+              Team Analytics
+            </button>
           </nav>
         </div>
 
@@ -570,6 +579,8 @@ export function App({ wsFactory }: AppProps = {}) {
             </div>
           </section>
         )}
+
+        {screen === 'team' && <TeamDashboardView />}
       </main>
 
       {activeApproval && (

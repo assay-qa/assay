@@ -9,8 +9,10 @@ import type {
   GenerateRequest,
   GenerateResponse,
   HealPRResult,
+  OrgAIUsageSummary,
   RunRecord,
   Step,
+  TrendAnalyticsReport,
   TriageOutcome,
 } from '../types/assay';
 
@@ -190,4 +192,27 @@ export async function fileBugTicket(params: BugFilingRequest): Promise<BugFiling
 export async function fetchCoverage(acFile?: string): Promise<CoverageResponse> {
   const query = acFile && acFile.trim() ? `?acFile=${encodeURIComponent(acFile.trim())}` : '';
   return apiFetch(`/api/v1/coverage${query}`);
+}
+
+export async function fetchTrendAnalytics(suiteId?: string, days = 90): Promise<TrendAnalyticsReport> {
+  const params = new URLSearchParams();
+  if (suiteId && suiteId.trim()) {
+    params.set('suiteId', suiteId.trim());
+  }
+  if (days > 0) {
+    params.set('days', String(days));
+  }
+  const qs = params.toString();
+  return apiFetch(`/api/v1/analytics/trends${qs ? `?${qs}` : ''}`);
+}
+
+export async function updateOrgAIBudget(params: {
+  mode: 'managed' | 'byok';
+  monthlySpendCapUsd: number;
+  markupPct?: number;
+}): Promise<OrgAIUsageSummary['policy']> {
+  return apiFetch('/api/v1/ai/budget', {
+    method: 'PUT',
+    body: JSON.stringify(params),
+  });
 }

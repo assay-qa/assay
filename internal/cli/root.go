@@ -54,6 +54,7 @@ type Dependencies struct {
 	TelemetryHTTPClient *http.Client
 	FigmaHTTPClient     *http.Client
 	GitHubHTTPClient    *http.Client
+	CloudHTTPClient     *http.Client
 	SnapshotSource      generate.SnapshotSource
 }
 
@@ -103,6 +104,8 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runCoverage(rest, stdout, stderr, deps)
 	case "bug":
 		return runBug(rest, stdout, stderr, deps)
+	case "cloud":
+		return runCloud(rest, stdout, stderr, deps)
 	case "studio":
 		return runStudio(rest, stdout, stderr, deps)
 	default:
@@ -141,6 +144,7 @@ Usage:
 
 Available Commands:
   bug         File a scrubbed Jira or Linear bug from a failed Evidence Bundle (PRD-020)
+  cloud       Run or interact with the Team Cloud Control Plane & hosted Evidence Store
   coverage    Compute AC coverage matrix (ROLE-07, acRefs, FlakeStore)
   doctor      Check host prerequisites (agent-browser, agent-desktop, ffmpeg)
   eval        Run the Golden Model Evaluation Harness (Macro-F1, safety gate, cost)

@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-assay-vpc-config
+  labels:
+    app.kubernetes.io/name: assay-vpc-runner
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  assay.config.json: |
+    {
+      "schemaVersion": "assay.config.v1",
+      "providers": {
+        "vpc_default": {
+          "type": "{{ .Values.model.vpcProviderType }}",
+          "model": "qwen2.5-vl-32b",
+          "vpcEndpoint": "{{ .Values.model.vpcEndpoint }}"
+        }
+      },
+      "roles": {
+        "ROLE-03": { "primary": "vpc_default" },
+        "ROLE-05": { "primary": "vpc_default" }
+      }
+    }

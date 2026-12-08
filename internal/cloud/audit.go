@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/assay-qa/assay/internal/evidence"
 )
 
 // GenesisAuditHash seeds sequence #1 in the append-only hash chain (SRS-027).
@@ -397,9 +399,19 @@ func computeAuditEntryHash(seq uint64, prevHash string, ev AuditEvent) string {
 
 func cloneAuditEvent(ev AuditEvent) AuditEvent {
 	cp := ev
+	scrubber := evidence.NewScrubber()
 	if ev.Metadata != nil {
 		cp.Metadata = make(map[string]any, len(ev.Metadata))
 		for k, v := range ev.Metadata {
+			if evidence.IsSensitiveFieldKey(k) {
+				cp.Metadata[k] = "[REDACTED]"
+				continue
+			}
+			if s, ok := v.(string); ok && s != "" {
+				scrubbed, _ := scrubber.ScrubText(s)
+				cp.Metadata[k] = scrubbed
+				continue
+			}
 			cp.Metadata[k] = v
 		}
 	}

@@ -178,6 +178,7 @@ type ArtifactPipeline struct {
 	cfg      ObjectStorageConfig
 	store    Store
 	objStore ObjectStore
+	residency *RegionalStorageRouter
 	nowFn    func() time.Time
 }
 
@@ -210,7 +211,37 @@ func NewArtifactPipeline(cfg ObjectStorageConfig, store Store, objStore ObjectSt
 	}
 }
 
-// PresignUpload validates manifest redaction (failing closed with ASY-SEC-REDACT), computes 90-day expiry,
+// SetResidencyRouter attaches a RegionalStorageRouter to enforce EU/US pinning and WORM retention.
+func (p *ArtifactPipeline) SetResidencyRouter(r *RegionalStorageRouter) {
+	p.residency = r
+}
+
+// AttemptEarlyDelete rejects premature deletion when WORM retention has not yet expired (TSD §6.2).
+func (p *ArtifactPipeline) AttemptEarlyDelete(ctx context.Context, tenantID, evidenceID string, now time.Time) error {
+	if now.IsZero() {
+		now = p.nowFn().UTC()
+	}
+	rec, found, err := p.store.GetEvidence(ctx, tenantID, evidenceID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return &CloudError{Code: ErrCodeNotFound, HTTPStatus: http.StatusNotFound, Message: "evidence bundle not found"}
+	}
+	if rec.WORMLocked && now.Before(rec.ExpiresAt) {
+		return &CloudError{
+			Code:       ErrCodeWORMLocked,
+			HTTPStatus: http.StatusForbidden,
+			Message:    fmt.Sprintf("evidence bundle %q is WORM-locked until %s (TSD §6.2)", evidenceID, rec.ExpiresAt.Format(time.RFC3339)),
+		}
+	}
+	if p.objStore != nil {
+		_, _ = p.objStore.DeletePrefix(ctx, rec.ObjectPrefix)
+	}
+	return nil
+}
+
+// PresignUpload validates manifest redaction (failing closed with ASY-SEC-REDACT), computes regional pinning & expiry,
 // stores PENDING_UPLOAD Evidence metadata, and returns presigned PUT upload URLs for S3 or GCS.
 func (p *ArtifactPipeline) PresignUpload(ctx context.Context, tenantID string, req PresignUploadRequest) (PresignUploadResponse, error) {
 	if strings.TrimSpace(tenantID) == "" {
@@ -227,8 +258,13 @@ func (p *ArtifactPipeline) PresignUpload(ctx context.Context, tenantID string, r
 		return PresignUploadResponse{}, &CloudError{Code: ErrCodeBadRequest, HTTPStatus: http.StatusBadRequest, Message: err.Error()}
 	}
 
+	effCfg, pol, resErr := p.residency.ResolveForTenant(tenantID, p.cfg)
+	if resErr != nil {
+		return PresignUploadResponse{}, resErr
+	}
+
 	now := p.nowFn().UTC()
-	retentionDays := p.cfg.RetentionDays
+	retentionDays := effCfg.RetentionDays
 	if retentionDays <= 0 {
 		retentionDays = DefaultHostedRetentionDays
 	}
@@ -253,7 +289,7 @@ func (p *ArtifactPipeline) PresignUpload(ctx context.Context, tenantID string, r
 			}
 		}
 		objectKey := prefix + f.RelPath
-		uploadURL, headers, pErr := p.presignObjectPut(objectKey, f.ContentType, now)
+		uploadURL, headers, pErr := presignObjectPutForConfig(effCfg, objectKey, f.ContentType, now)
 		if pErr != nil {
 			return PresignUploadResponse{}, pErr
 		}
@@ -274,13 +310,15 @@ func (p *ArtifactPipeline) PresignUpload(ctx context.Context, tenantID string, r
 		RunID:             req.Manifest.RunID,
 		TestID:            req.Manifest.TestID,
 		RedactionVerified: true,
-		StorageProvider:   strings.ToLower(strings.TrimSpace(p.cfg.Provider)),
-		Bucket:            p.cfg.Bucket,
+		StorageProvider:   strings.ToLower(strings.TrimSpace(effCfg.Provider)),
+		Bucket:            effCfg.Bucket,
 		ObjectPrefix:      prefix,
 		Manifest:          req.Manifest,
 		ArtifactPaths:     relPaths,
 		Status:            "PENDING_UPLOAD",
 		RetentionDays:     retentionDays,
+		DataRegion:        pol.Region,
+		WORMLocked:        pol.WORMLocked,
 		CreatedAt:         now,
 		ExpiresAt:         expiresAt,
 	}
@@ -325,9 +363,9 @@ func (p *ArtifactPipeline) PurgeExpired(ctx context.Context, now time.Time) (Ret
 	return rep, nil
 }
 
-func (p *ArtifactPipeline) presignObjectPut(objectKey, contentType string, now time.Time) (string, map[string]string, error) {
-	provider := strings.ToLower(strings.TrimSpace(p.cfg.Provider))
-	bucket := strings.TrimSpace(p.cfg.Bucket)
+func presignObjectPutForConfig(cfg ObjectStorageConfig, objectKey, contentType string, now time.Time) (string, map[string]string, error) {
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	bucket := strings.TrimSpace(cfg.Bucket)
 	if bucket == "" && provider != StorageProviderLocal {
 		bucket = "assay-evidence"
 	}
@@ -337,10 +375,10 @@ func (p *ArtifactPipeline) presignObjectPut(objectKey, contentType string, now t
 	}
 	switch provider {
 	case StorageProviderS3:
-		u, err := PresignS3PutURL(p.cfg.Endpoint, bucket, p.cfg.Region, objectKey, p.cfg.AccessKeyID, p.cfg.SecretAccessKey, p.cfg.PresignTTL, now)
+		u, err := PresignS3PutURL(cfg.Endpoint, bucket, cfg.Region, objectKey, cfg.AccessKeyID, cfg.SecretAccessKey, cfg.PresignTTL, now)
 		return u, headers, err
 	case StorageProviderGCS:
-		u, err := PresignGCSPutURL(p.cfg.Endpoint, bucket, objectKey, p.cfg.AccessKeyID, p.cfg.SecretAccessKey, p.cfg.PresignTTL, now)
+		u, err := PresignGCSPutURL(cfg.Endpoint, bucket, objectKey, cfg.AccessKeyID, cfg.SecretAccessKey, cfg.PresignTTL, now)
 		return u, headers, err
 	case StorageProviderLocal:
 		return "/api/v1/storage/objects/" + cleanObjectKey(objectKey), headers, nil
@@ -348,7 +386,7 @@ func (p *ArtifactPipeline) presignObjectPut(objectKey, contentType string, now t
 		return "", nil, &CloudError{
 			Code:       ErrCodeBadRequest,
 			HTTPStatus: http.StatusBadRequest,
-			Message:    fmt.Sprintf("unsupported storage provider %q (expected s3, gcs, or local)", p.cfg.Provider),
+			Message:    fmt.Sprintf("unsupported storage provider %q (expected s3, gcs, or local)", cfg.Provider),
 		}
 	}
 }

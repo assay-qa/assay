@@ -73,10 +73,13 @@ type GitHubIntegrationConfig struct {
 
 // ProviderConfig defines one named model backend entry in `assay.config.json`.
 type ProviderConfig struct {
-	Type           string  `json:"type"` // "ollama" | "openai-compat" | "gemini" | "vertex" | "anthropic" | "bedrock"
+	Type           string  `json:"type"` // "ollama" | "openai-compat" | "vllm" | "azure-openai" | "gemini" | "vertex" | "anthropic" | "bedrock"
 	Model          string  `json:"model"`
 	BaseURL        string  `json:"baseUrl,omitempty"`
+	VPCEndpoint    string  `json:"vpcEndpoint,omitempty"` // Private VPC / Private Service Connect endpoint override (PRD-024)
 	APIKeyEnv      string  `json:"apiKeyEnv,omitempty"`
+	Deployment     string  `json:"deployment,omitempty"` // Azure OpenAI deployment name
+	APIVersion     string  `json:"apiVersion,omitempty"` // Azure OpenAI API version
 	Mode           string  `json:"mode,omitempty"`
 	Project        string  `json:"project,omitempty"`
 	Location       string  `json:"location,omitempty"`
@@ -168,7 +171,10 @@ func ValidateConfigBytes(data []byte) (*Config, []ConfigValidationError) {
 				"type":           true,
 				"model":          true,
 				"baseUrl":        true,
+				"vpcEndpoint":    true,
 				"apiKeyEnv":      true,
+				"deployment":     true,
+				"apiVersion":     true,
 				"mode":           true,
 				"project":        true,
 				"location":       true,
@@ -371,6 +377,15 @@ func ValidateConfig(cfg *Config) []ConfigValidationError {
 					})
 				}
 			}
+			if strings.TrimSpace(pc.VPCEndpoint) != "" {
+				u, uErr := url.Parse(strings.TrimSpace(pc.VPCEndpoint))
+				if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					errs = append(errs, ConfigValidationError{
+						Path:    "/providers/" + name + "/vpcEndpoint",
+						Message: fmt.Sprintf("invalid vpcEndpoint %q: expected http:// or https:// URL", pc.VPCEndpoint),
+					})
+				}
+			}
 			if strings.TrimSpace(pc.Mode) != "" {
 				mode := strings.ToLower(strings.TrimSpace(pc.Mode))
 				if mode != "native" && mode != "openai-compat" {
@@ -509,7 +524,7 @@ func ValidateConfig(cfg *Config) []ConfigValidationError {
 
 func isValidProviderType(t string) bool {
 	switch t {
-	case "ollama", "openai", "openai-compat", "vllm", "lmstudio", "vercel-ai-gateway", "gemini", "vertex", "anthropic", "bedrock":
+	case "ollama", "openai", "openai-compat", "vllm", "lmstudio", "vercel-ai-gateway", "gemini", "vertex", "anthropic", "bedrock", "azure-openai":
 		return true
 	default:
 		return false
@@ -579,12 +594,16 @@ func buildProvider(name string, pc ProviderConfig) (ModelProvider, error) {
 		timeout = time.Duration(pc.TimeoutMS) * time.Millisecond
 	}
 	client := &http.Client{Timeout: timeout}
+	effectiveBase := strings.TrimSpace(pc.VPCEndpoint)
+	if effectiveBase == "" {
+		effectiveBase = strings.TrimSpace(pc.BaseURL)
+	}
 
 	switch strings.ToLower(strings.TrimSpace(pc.Type)) {
 	case "ollama":
 		return &OllamaProvider{
 			Model:      pc.Model,
-			BaseURL:    pc.BaseURL,
+			BaseURL:    effectiveBase,
 			Mode:       pc.Mode,
 			Think:      pc.Think,
 			HTTPClient: client,
@@ -597,15 +616,24 @@ func buildProvider(name string, pc ProviderConfig) (ModelProvider, error) {
 		return &OpenAICompatProvider{
 			ProviderLabel: label,
 			Model:         pc.Model,
-			BaseURL:       pc.BaseURL,
+			BaseURL:       effectiveBase,
 			APIKeyEnv:     pc.APIKeyEnv,
 			UseJSONSchema: pc.UseJSONSchema,
 			HTTPClient:    client,
 		}, nil
+	case "azure-openai":
+		return &AzureOpenAIProvider{
+			Deployment: pc.Deployment,
+			APIVersion: pc.APIVersion,
+			Model:      pc.Model,
+			BaseURL:    effectiveBase,
+			APIKeyEnv:  pc.APIKeyEnv,
+			HTTPClient: client,
+		}, nil
 	case "gemini":
 		g := NewGeminiProvider(pc.Model)
-		if pc.BaseURL != "" {
-			g.BaseURL = pc.BaseURL
+		if effectiveBase != "" {
+			g.BaseURL = effectiveBase
 		}
 		if pc.APIKeyEnv != "" {
 			g.APIKeyEnv = pc.APIKeyEnv
@@ -616,7 +644,7 @@ func buildProvider(name string, pc ProviderConfig) (ModelProvider, error) {
 	case "vertex":
 		return &VertexAPIKeyProvider{
 			Model:          pc.Model,
-			BaseURL:        pc.BaseURL,
+			BaseURL:        effectiveBase,
 			APIKeyEnv:      pc.APIKeyEnv,
 			Project:        pc.Project,
 			Location:       pc.Location,
@@ -626,7 +654,7 @@ func buildProvider(name string, pc ProviderConfig) (ModelProvider, error) {
 	case "anthropic":
 		return &AnthropicProvider{
 			Model:      pc.Model,
-			BaseURL:    pc.BaseURL,
+			BaseURL:    effectiveBase,
 			APIKeyEnv:  pc.APIKeyEnv,
 			HTTPClient: client,
 		}, nil
@@ -638,7 +666,7 @@ func buildProvider(name string, pc ProviderConfig) (ModelProvider, error) {
 		return &BedrockProvider{
 			Model:      pc.Model,
 			Region:     region,
-			BaseURL:    pc.BaseURL,
+			BaseURL:    effectiveBase,
 			APIKeyEnv:  pc.APIKeyEnv,
 			HTTPClient: client,
 		}, nil

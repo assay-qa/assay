@@ -191,4 +191,32 @@ func TestCLICloudMigrateAndUploadEvidenceRedactionGate(t *testing.T) {
 	if codeBadVf := ExecuteWithDeps([]string{"cloud", "signoff", "--verify", signJSON}, &vfBadOut, &vfBadErr, deps); codeBadVf != ExitTestFail {
 		t.Fatalf("tampered signoff --verify expected ExitTestFail (1), got %d", codeBadVf)
 	}
+
+	// 7. `assay cloud security-audit --json` enforces 0 leaks across all 6 NFR-007 telemetry/artifact surfaces.
+	var secOut, secErr bytes.Buffer
+	if codeSec := ExecuteWithDeps([]string{"cloud", "security-audit", "--json"}, &secOut, &secErr, deps); codeSec != ExitOK || !strings.Contains(secOut.String(), `"nfr007Passed": true`) {
+		t.Fatalf("cloud security-audit failed code=%d stdout=%s stderr=%s", codeSec, secOut.String(), secErr.String())
+	}
+
+	// 8. `assay cloud vpc-runner --air-gapped` executes local specs with 0 external internet egress.
+	airDir := t.TempDir()
+	airOutDir := filepath.Join(t.TempDir(), "air-out")
+	_ = os.WriteFile(filepath.Join(airDir, "offline.assay.json"), []byte(`{
+		"schemaVersion": "assay.test.v1",
+		"id": "t_offline_cli",
+		"title": "Offline Smoke",
+		"driver": "web",
+		"steps": [{"id":"s1","order":1,"intent":"Open internal URL","driverTarget":"web","action":"open","input":{"url":"https://intranet.corp.internal"}}]
+	}`), 0o600)
+	var airOut, airErr bytes.Buffer
+	if codeAir := ExecuteWithDeps([]string{
+		"cloud", "vpc-runner",
+		"--air-gapped",
+		"--bundle-dir", airDir,
+		"--out-dir", airOutDir,
+		"--allowed-domains", "intranet.corp.internal",
+		"--json",
+	}, &airOut, &airErr, deps); codeAir != ExitOK || !strings.Contains(airOut.String(), `"externalEgressCount": 0`) {
+		t.Fatalf("cloud vpc-runner --air-gapped failed code=%d stdout=%s stderr=%s", codeAir, airOut.String(), airErr.String())
+	}
 }

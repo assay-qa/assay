@@ -30,7 +30,8 @@
               "gemini",
               "vertex",
               "anthropic",
-              "bedrock"
+              "bedrock",
+              "azure-openai"
             ]
           },
           "model": {
@@ -40,7 +41,16 @@
           "baseUrl": {
             "type": "string"
           },
+          "vpcEndpoint": {
+            "type": "string"
+          },
           "apiKeyEnv": {
+            "type": "string"
+          },
+          "deployment": {
+            "type": "string"
+          },
+          "apiVersion": {
             "type": "string"
           },
           "mode": {

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/assay-qa/assay/internal/evidence"
 )
 
 // Canonical Assay OpenTelemetry attribute keys (NFR-009).
@@ -194,7 +196,7 @@ func (t *Tracer) StartSpan(ctx context.Context, name string, attrs map[string]an
 	copiedAttrs := make(map[string]any, len(attrs))
 	for k, v := range attrs {
 		if k != "" {
-			copiedAttrs[k] = v
+			copiedAttrs[k] = scrubSpanAttribute(k, v)
 		}
 	}
 
@@ -306,7 +308,7 @@ func (s *Span) SetAttribute(key string, value any) {
 	if s.attrs == nil {
 		s.attrs = make(map[string]any)
 	}
-	s.attrs[key] = value
+	s.attrs[key] = scrubSpanAttribute(key, value)
 }
 
 // SetAttributes sets multiple span attributes at once. No-op if s is nil or ended.
@@ -324,7 +326,7 @@ func (s *Span) SetAttributes(attrs map[string]any) {
 	}
 	for k, v := range attrs {
 		if k != "" {
-			s.attrs[k] = v
+			s.attrs[k] = scrubSpanAttribute(k, v)
 		}
 	}
 }
@@ -340,7 +342,23 @@ func (s *Span) SetStatus(code StatusCode, message string) {
 		return
 	}
 	s.status = code
-	s.statusMsg = message
+	if message != "" {
+		scrubbed, _ := evidence.NewScrubber().ScrubText(message)
+		s.statusMsg = scrubbed
+	} else {
+		s.statusMsg = ""
+	}
+}
+
+func scrubSpanAttribute(key string, value any) any {
+	if !strings.HasPrefix(key, "assay.tokens_") && !strings.HasPrefix(key, "assay.cost_") && evidence.IsSensitiveFieldKey(key) {
+		return "[REDACTED]"
+	}
+	if str, ok := value.(string); ok && str != "" {
+		scrubbed, _ := evidence.NewScrubber().ScrubText(str)
+		return scrubbed
+	}
+	return value
 }
 
 // End finalizes the span and queues it on the parent Tracer. Safe to call multiple times or on nil.

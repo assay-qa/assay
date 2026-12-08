@@ -1,0 +1,80 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-assay-vpc-runner
+  labels:
+    app.kubernetes.io/name: assay-vpc-runner
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    assay.qa/residency-region: {{ .Values.residency.region | quote }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: assay-vpc-runner
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: assay-vpc-runner
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+        runAsUser: {{ .Values.securityContext.runAsUser }}
+        runAsGroup: {{ .Values.securityContext.runAsGroup }}
+        fsGroup: {{ .Values.securityContext.fsGroup }}
+        seccompProfile:
+          type: {{ .Values.securityContext.seccompProfile.type }}
+      containers:
+        - name: runner
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Topology 4 Split-Plane: strictly outbound polling — ZERO inbound listening ports exposed.
+          args:
+            - cloud
+            - vpc-runner
+            - --server
+            - {{ .Values.controlPlane.url | quote }}
+            - --region
+            - {{ .Values.residency.region | quote }}
+            - --allowed-domains
+            - {{ join "," .Values.networkPolicy.allowedDomains | quote }}
+{{- if .Values.airGapped.enabled }}
+            - --air-gapped
+            - --bundle-dir
+            - {{ .Values.airGapped.bundleDir | quote }}
+            - --out-dir
+            - {{ .Values.airGapped.outDir | quote }}
+{{- end }}
+          env:
+            - name: ASSAY_CLOUD_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.existingSecret }}
+                  key: {{ .Values.controlPlane.tokenKey }}
+            - name: ASSAY_RESIDENCY_REGION
+              value: {{ .Values.residency.region | quote }}
+            - name: ASSAY_VAULT_PROVIDER
+              value: {{ .Values.vaultPlugin.provider | quote }}
+          securityContext:
+            runAsNonRoot: {{ .Values.securityContext.runAsNonRoot }}
+            readOnlyRootFilesystem: {{ .Values.securityContext.readOnlyRootFilesystem }}
+            allowPrivilegeEscalation: {{ .Values.securityContext.allowPrivilegeEscalation }}
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp-ephemeral
+              mountPath: /tmp
+            - name: vpc-config
+              mountPath: /etc/assay
+              readOnly: true
+      volumes:
+        - name: tmp-ephemeral
+          emptyDir: {}
+        - name: vpc-config
+          configMap:
+            name: {{ .Release.Name }}-assay-vpc-config

@@ -34,8 +34,11 @@ const (
 	ErrCodeSSOInvalid        = "ASY-AUTH-SSO_INVALID"
 	ErrCodeAssertionExpired  = "ASY-AUTH-ASSERTION_EXPIRED"
 	ErrCodeRoleDenied        = "ASY-AUTH-ROLE_DENIED"
-	ErrCodeScopeDenied       = "ASY-AUTH-SCOPE_DENIED"
-	ErrCodeAuditUnavailable  = "ASY-AUD-001"
+	ErrCodeScopeDenied        = "ASY-AUTH-SCOPE_DENIED"
+	ErrCodeAuditUnavailable   = "ASY-AUD-001"
+	ErrCodeResidencyViolation = "ASY-VPC-RESIDENCY"
+	ErrCodeWORMLocked         = "ASY-VPC-WORM_LOCKED"
+	ErrCodeEgressBlocked      = "ASY-VPC-EGRESS_BLOCKED"
 
 	RoleViewer  = "viewer"
 	RoleAuthor  = "author"
@@ -139,6 +142,8 @@ type EvidenceRecord struct {
 	ArtifactPaths     []string          `json:"artifactPaths,omitempty"`
 	Status            string            `json:"status"` // "PENDING_UPLOAD" | "AVAILABLE" | "DELETED"
 	RetentionDays     int               `json:"retentionDays"`
+	DataRegion        string            `json:"dataRegion,omitempty"`
+	WORMLocked        bool              `json:"wormLocked,omitempty"`
 	CreatedAt         time.Time         `json:"createdAt"`
 	UploadedAt        *time.Time        `json:"uploadedAt,omitempty"`
 	ExpiresAt         time.Time         `json:"expiresAt"`

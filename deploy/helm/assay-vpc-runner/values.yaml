@@ -1,0 +1,59 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/assay-qa/assay-runner
+  tag: v0.1.0
+  pullPolicy: IfNotPresent
+
+residency:
+  region: eu # "us" | "eu"
+  cloudRegion: eu-central-1
+  wormRetentionDays: 365
+
+controlPlane:
+  url: https://control.assay.internal
+  existingSecret: assay-vpc-token
+  tokenKey: token
+
+airGapped:
+  enabled: false
+  bundleDir: /bundles
+  outDir: /tmp/assay-offline
+
+networkPolicy:
+  zeroEgress: true
+  allowedDomains:
+    - "*.corp.internal"
+  controlPlaneCIDRs:
+    - 10.20.0.0/16
+  vpcModelCIDRs:
+    - 10.30.0.0/16
+
+model:
+  vpcProviderType: vllm # vllm | bedrock | vertex | azure-openai
+  vpcEndpoint: http://vllm.ml.svc.cluster.local:8000
+
+vaultPlugin:
+  enabled: true
+  provider: hashicorp # hashicorp | aws | 1password
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+resources:
+  limits:
+    cpu: "4"
+    memory: "8Gi"
+  requests:
+    cpu: "1"
+    memory: "2Gi"

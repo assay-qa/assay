@@ -108,6 +108,8 @@ func ExecuteWithDeps(args []string, stdout, stderr io.Writer, deps Dependencies)
 		return runCloud(rest, stdout, stderr, deps)
 	case "studio":
 		return runStudio(rest, stdout, stderr, deps)
+	case "vault-plugin":
+		return runVaultPlugin(rest, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n", cmd)
 		printUsage(stderr)
@@ -156,8 +158,9 @@ Available Commands:
   run         Execute deterministic E2E suites ($0 LLM on passing Hard checks)
   studio      Launch local Authoring Studio & authenticated WS proxy (ADR-011)
   triage      Classify failed Evidence Bundles with ROLE-05
-  validate    Validate one or more *.assay.json specs against assay.test.v1
-  version     Print Assay CLI version metadata
+  validate     Validate one or more *.assay.json specs against assay.test.v1
+  vault-plugin Serve out-of-process agent-browser.plugin.v1 stdio Vault adapter
+  version      Print Assay CLI version metadata
   help        Show this help message
 `)
 }

@@ -46,23 +46,26 @@ var (
 	}
 
 	sensitiveSegmentTokens = map[string]bool{
-		"pass":      true,
-		"password":  true,
-		"passwd":    true,
-		"pin":       true,
-		"secret":    true,
-		"token":     true,
-		"otp":       true,
-		"cvv":       true,
-		"auth":      true,
-		"csrf":      true,
-		"xsrf":      true,
-		"signature": true,
-		"sig":       true,
+		"pass":          true,
+		"password":      true,
+		"passwd":        true,
+		"pin":           true,
+		"secret":        true,
+		"token":         true,
+		"otp":           true,
+		"cvv":           true,
+		"auth":          true,
+		"authorization": true,
+		"cookie":        true,
+		"csrf":          true,
+		"xsrf":          true,
+		"signature":     true,
+		"sig":           true,
 	}
 
 	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:token|access_token|id_token|refresh_token|csrf|xsrf|auth|apikey|api_key|signature|sig|password|secret)=)([^&"'\s<>\\]+)`)
-	reHeaderText  = regexp.MustCompile(`(?i)(["']?(?:x-api-key|authorization|x-auth-token|x-csrf-token|cookie|set-cookie)["']?\s*:\s*["'])([^"']+)(["'])`)
+	reKVSecret    = regexp.MustCompile(`(?i)(\b(?:password|passwd|secret|apikey|api_key)\s*[=:]\s*)([^\s&"'<>\\;,]+)`)
+	reHeaderText  = regexp.MustCompile(`(?i)(["']?(?:x-api-key|authorization|x-auth-token|x-csrf-token|cookie|set-cookie|password|passwd|secret)["']?\s*:\s*["']?)([^"'\n\r,}]+)(["']?)`)
 	reTokenText   = regexp.MustCompile(`\b(?:sk_live_[A-Za-z0-9_]+|gh[opusr]_[A-Za-z0-9_]+|Bearer\s+[A-Za-z0-9._\-]+)\b`)
 )
 
@@ -183,6 +186,14 @@ func (s *DefaultScrubber) ScrubText(text string) (string, int) {
 		}
 		total++
 		return match[:idx+1] + RedactedPlaceholder
+	})
+	out = reKVSecret.ReplaceAllStringFunc(out, func(match string) string {
+		sub := reKVSecret.FindStringSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		total++
+		return sub[1] + RedactedPlaceholder
 	})
 	out = reHeaderText.ReplaceAllStringFunc(out, func(match string) string {
 		sub := reHeaderText.FindStringSubmatch(match)

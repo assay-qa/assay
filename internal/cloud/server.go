@@ -32,13 +32,14 @@ type ServerConfig struct {
 	EscalationQueue    *LeadEscalationQueue
 	EscalationWebhooks EscalationWebhookConfig
 	SignOffService     *SignOffService
+	ResidencyRouter    *RegionalStorageRouter
 	WebhookSecret      string
 	RetentionNowFn     func() time.Time
 }
 
 // Server exposes authenticated, tenant-isolated REST endpoints for SRS §5 Control Plane entities,
 // SAML/OIDC/SCIM 4-role RBAC (SRS-026), immutable hash-chained audit logs, QA Lead approval escalation
-// queues, and Ed25519 Release Sign-Off exports (SRS-016, SRS-027).
+// queues, Ed25519 Release Sign-Off exports (SRS-016, SRS-027), and EU/US regional WORM pinning (SRS-028).
 type Server struct {
 	cfg        ServerConfig
 	store      Store
@@ -47,6 +48,7 @@ type Server struct {
 	aiGateway  *AIGateway
 	objStore   ObjectStore
 	pipeline   *ArtifactPipeline
+	residency  *RegionalStorageRouter
 	identity   *IdentityManager
 	audit      *AuditLogger
 	escalation *LeadEscalationQueue
@@ -108,6 +110,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 
+	residency := cfg.ResidencyRouter
+	if residency == nil {
+		residency = NewRegionalStorageRouter(nil)
+	}
+	pipeline.SetResidencyRouter(residency)
+
 	return &Server{
 		cfg:        cfg,
 		store:      store,
@@ -116,12 +124,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		aiGateway:  aiGateway,
 		objStore:   objStore,
 		pipeline:   pipeline,
+		residency:  residency,
 		identity:   identity,
 		audit:      audit,
 		escalation: escalation,
 		signOff:    signOff,
 	}, nil
 }
+
+// Residency returns the server's EU/US regional data residency router.
+func (s *Server) Residency() *RegionalStorageRouter { return s.residency }
 
 // Identity returns the configured enterprise IdentityManager (SSO/SAML/OIDC/SCIM/JWT).
 func (s *Server) Identity() *IdentityManager { return s.identity }
@@ -443,6 +455,44 @@ func (s *Server) Handler() http.Handler {
 			items, err := s.store.ListFlakeRecords(r.Context(), ident.TenantID)
 			handleStoreResult(w, map[string]any{"flakes": items}, err)
 
+		case p == "/api/v1/residency/policy" && r.Method == http.MethodGet:
+			if cErr := Authorize(ident, PermRead); cErr != nil {
+				writeCloudError(w, cErr)
+				return
+			}
+			pol, found := s.residency.GetPolicy(ident.TenantID)
+			writeCloudJSON(w, http.StatusOK, map[string]any{"configured": found, "policy": pol})
+		case p == "/api/v1/residency/policy" && r.Method == http.MethodPut:
+			if cErr := Authorize(ident, PermRBACAdmin); cErr != nil {
+				writeCloudError(w, cErr)
+				return
+			}
+			var pol DataResidencyPolicy
+			if !decodeJSONBody(w, r, 64<<10, &pol) {
+				return
+			}
+			pol.TenantID = ident.TenantID
+			if aErr := s.recordAudit(r.Context(), ident, "POLICY_CHANGE", "data_residency", pol.Region, "ALLOWED", "", map[string]any{
+				"region":            pol.Region,
+				"wormLocked":        pol.WORMLocked,
+				"wormRetentionDays": pol.WORMRetentionDays,
+			}); aErr != nil {
+				writeCloudError(w, aErr)
+				return
+			}
+			saved, err := s.residency.SetPolicy(pol)
+			handleStoreResult(w, saved, err)
+		case strings.HasPrefix(p, "/api/v1/evidence/") && r.Method == http.MethodDelete:
+			if cErr := Authorize(ident, PermEvidencePurge); cErr != nil {
+				writeCloudError(w, cErr)
+				return
+			}
+			evidenceID := strings.TrimSpace(strings.TrimPrefix(p, "/api/v1/evidence/"))
+			if err := s.pipeline.AttemptEarlyDelete(r.Context(), ident.TenantID, evidenceID, s.nowUTC()); err != nil {
+				writeCloudError(w, err)
+				return
+			}
+			writeCloudJSON(w, http.StatusOK, map[string]any{"deleted": true, "evidenceId": evidenceID})
 		case p == "/api/v1/evidence/presign" && r.Method == http.MethodPost:
 			if cErr := Authorize(ident, PermEvidenceWrite); cErr != nil {
 				writeCloudError(w, cErr)

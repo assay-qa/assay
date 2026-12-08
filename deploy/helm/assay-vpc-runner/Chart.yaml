@@ -1,0 +1,14 @@
+apiVersion: v2
+name: assay-vpc-runner
+description: Hardened zero-egress / outbound-polling VPC & Air-Gapped Runner Plane for Assay Enterprise (SRS §8 Topology 4)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - assay
+  - qa
+  - enterprise
+  - vpc
+  - airgap
+maintainers:
+  - name: Assay Security & Platform Team
